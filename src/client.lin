@@ -1,0 +1,325 @@
+//! Target-gated (`BuildTarget.HAS_NET`) pure-Lin IMAP4rev1/rev2 client (`ImapClient`).
+
+@file:When(BuildTarget.HAS_NET)
+
+/// Verified-TLS IMAP client implementing RFC 3501/9051 core mailbox commands.
+pub struct ImapClient {
+	wire: ImapWireReader
+	limits: ImapLimits
+	nextTagId: I64
+	closed: Bool
+	selectedMailbox: String
+}
+
+struct CommandOutcome {
+	untaggedLines: List[String]
+	untaggedRaw: List[List[U8]]
+	okText: String
+}
+
+def ImapClient {
+	/// Connects to an implicit IMAPS server (e.g. port 993) with strict system CA verification.
+	pub fun ConnectTls(host: String, port: I64, limits: ImapLimits) -> ImapClient ! ImapError {
+		ImapClient.ConnectTlsWithConfig(host, port, limits, host, "")
+	}
+
+	/// Connects to an implicit IMAPS server with explicit SNI `serverName` and optional custom `rootCaPem`.
+	pub fun ConnectTlsWithConfig(host: String, port: I64, limits: ImapLimits, serverName: String, rootCaPem: String) -> ImapClient ! ImapError {
+		let tr = try ConnectImapTransport(host, port, limits, true, serverName, rootCaPem)
+		var client = ImapClient{
+			wire: ImapWireReader.New(tr)
+			limits: limits
+			nextTagId: 1
+			closed: false
+			selectedMailbox: ""
+		}
+		match client.ReadGreeting() {
+			.Ok(_) => .Ok(client)
+			.Err(e) => {
+				client.Close()
+				.Err(e)
+			}
+		}
+	}
+
+	/// Connects over TCP and immediately upgrades via `STARTTLS` with strict system CA verification.
+	pub fun ConnectStartTls(host: String, port: I64, limits: ImapLimits) -> ImapClient ! ImapError {
+		ImapClient.ConnectStartTlsWithConfig(host, port, limits, host, "")
+	}
+
+	/// Connects over TCP, performs `STARTTLS`, and verifies TLS 1.3 against `serverName` and optional `rootCaPem`.
+	pub fun ConnectStartTlsWithConfig(host: String, port: I64, limits: ImapLimits, serverName: String, rootCaPem: String) -> ImapClient ! ImapError {
+		let tr = try ConnectImapTransport(host, port, limits, false, serverName, rootCaPem)
+		var client = ImapClient{
+			wire: ImapWireReader.New(tr)
+			limits: limits
+			nextTagId: 1
+			closed: false
+			selectedMailbox: ""
+		}
+		match client.ReadGreeting() {
+			.Ok(_) => {}
+			.Err(e) => {
+				client.Close()
+				return .Err(e)
+			}
+		}
+		let tag = client.NextTag()
+		let cmd = match FormatStartTlsCmd(tag) {
+			.Ok(c) => c
+			.Err(e) => {
+				client.Close()
+				return .Err(e)
+			}
+		}
+		match client.ExecuteCommand(tag, cmd, .Protocol) {
+			.Ok(_) => {}
+			.Err(e) => {
+				client.Close()
+				return .Err(e)
+			}
+		}
+		// Reject any smuggled plaintext bytes buffered after STARTTLS OK before handshake.
+		client.wire.ResetBuffer()
+		let verifyName = if serverName.Len() > 0 { serverName } else { host }
+		match client.wire.transport.UpgradeTls(verifyName, rootCaPem, limits) {
+			.Ok(_) => .Ok(client)
+			.Err(e) => {
+				client.closed = true
+				.Err(e)
+			}
+		}
+	}
+
+	/// Returns `true` when the active session is encrypted with TLS 1.3.
+	pub fun IsTls(self) -> Bool {
+		self.wire.transport.IsTls()
+	}
+
+	fun NextTag(var self) -> String {
+		let id = self.nextTagId
+		self.nextTagId = id + 1
+		"A" + id.ToString()
+	}
+
+	fun EnsureOpen(self) -> Unit ! ImapError {
+		if self.closed { return .Err(ImapError.New(.Io, "IMAP client is closed")) }
+		.Ok(.())
+	}
+
+	fun ReadGreeting(var self) -> Unit ! ImapError {
+		let lineBytes = try self.wire.ReadLine(self.limits)
+		let line = String.FromBytes(lineBytes.AsSlice())
+		match try ParseResponseLine(line, self.limits) {
+			.Untagged(rest) => {
+				let trimmed = TrimAsciiSlice(rest.Bytes())
+				if trimmed.Len() >= 2 && SliceEqAsciiFold(trimmed[0..2], b"ok") {
+					return .Ok(.())
+				}
+				if trimmed.Len() >= 7 && SliceEqAsciiFold(trimmed[0..7], b"preauth") {
+					return .Ok(.())
+				}
+				.Err(ImapError.New(.Protocol, "unexpected IMAP greeting: " + rest))
+			}
+			_ => .Err(ImapError.New(.Protocol, "expected untagged IMAP greeting"))
+		}
+	}
+
+	/// Reads a complete untagged line including any RFC 3501 `{N}\r\n<bytes>` literal continuations.
+	fun ReadFullUntagged(var self, firstLine: List[U8]) -> List[U8] ! ImapError {
+		let acc = List[U8].WithCapacity(firstLine.Len())
+		var current = firstLine
+		var totalLit: I64 = 0
+		for true {
+			acc.AppendSlice(current.AsSlice())
+			match try ParseTrailingLiteralSize(current.AsSlice(), self.limits) {
+				.Some(litLen) => {
+					if litLen > self.limits.maxLiteralBytes - totalLit {
+						return .Err(ImapError.New(.LimitExceeded, "IMAP combined literal payload exceeds maxLiteralBytes"))
+					}
+					totalLit += litLen
+					acc.Push(13u8)
+					acc.Push(10u8)
+					let litBytes = try self.wire.ReadExact(litLen, self.limits)
+					acc.AppendSlice(litBytes.AsSlice())
+					current = try self.wire.ReadLine(self.limits)
+				}
+				.None => break
+			}
+		}
+		.Ok(acc)
+	}
+
+	fun ExecuteCommand(var self, tag: String, cmd: String, noKind: ImapErrorKind) -> CommandOutcome ! ImapError {
+		try self.EnsureOpen()
+		try self.wire.transport.WriteBytes(cmd.Bytes())
+		let untaggedLines: List[String] = []
+		let untaggedRaw: List[List[U8]] = []
+		for true {
+			let lineBytes = try self.wire.ReadLine(self.limits)
+			// Pre-allocation literal guard before decoding or copying payload bytes.
+			let litOpt = try ParseTrailingLiteralSize(lineBytes.AsSlice(), self.limits)
+			let lineStr = String.FromBytes(lineBytes.AsSlice())
+			match try ParseResponseLine(lineStr, self.limits) {
+				.Untagged(rest) => {
+					if untaggedLines.Len() >= IMAP_MAX_ITEMS {
+						return .Err(ImapError.New(.LimitExceeded, "IMAP untagged response count exceeds limit"))
+					}
+					match litOpt {
+						.Some(_) => {
+							let full = try self.ReadFullUntagged(lineBytes)
+							let rawBody = List[U8].WithCapacity(if full.Len() >= 2 { full.Len() - 2 } else { 0 })
+							if full.Len() >= 2 {
+								rawBody.AppendSlice(full.AsSlice()[2..full.Len()])
+							}
+							untaggedLines.Push(String.FromBytes(rawBody.AsSlice()))
+							untaggedRaw.Push(rawBody)
+						}
+						.None => {
+							untaggedLines.Push(rest)
+							let rawBody = List[U8].WithCapacity(rest.Bytes().Len())
+							rawBody.AppendSlice(rest.Bytes())
+							untaggedRaw.Push(rawBody)
+						}
+					}
+				}
+				.TaggedOk(rtag, text) => {
+					if rtag != tag {
+						return .Err(ImapError.New(.Protocol, "mismatched IMAP response tag: expected " + tag + ", got " + rtag))
+					}
+					return .Ok(CommandOutcome{ untaggedLines: untaggedLines; untaggedRaw: untaggedRaw; okText: text })
+				}
+				.TaggedNo(rtag, text) => {
+					if rtag != tag {
+						return .Err(ImapError.New(.Protocol, "mismatched IMAP response tag: expected " + tag + ", got " + rtag))
+					}
+					return .Err(ImapError.New(noKind, text))
+				}
+				.TaggedBad(rtag, text) => {
+					if rtag != tag {
+						return .Err(ImapError.New(.Protocol, "mismatched IMAP response tag: expected " + tag + ", got " + rtag))
+					}
+					return .Err(ImapError.New(.Protocol, text))
+				}
+				.Continuation(text) => {
+					return .Err(ImapError.New(.Protocol, "unexpected IMAP continuation: " + text))
+				}
+			}
+		}
+		.Err(ImapError.New(.Protocol, "IMAP command terminated without tagged response"))
+	}
+
+	/// Authenticates using `LOGIN`, rejecting CRLF/CTL injection before writing to the wire.
+	pub fun Login(var self, user: String, pass: String) -> Unit ! ImapError {
+		try self.EnsureOpen()
+		let tag = self.NextTag()
+		let cmd = try FormatLoginCmd(tag, user, pass)
+		_ = try self.ExecuteCommand(tag, cmd, .Auth)
+		.Ok(.())
+	}
+
+	/// Lists mailbox names matching `reference` and `pattern`.
+	pub fun List(var self, reference: String, pattern: String) -> List[String] ! ImapError {
+		try self.EnsureOpen()
+		let tag = self.NextTag()
+		let cmd = try FormatListCmd(tag, reference, pattern)
+		let outcome = try self.ExecuteCommand(tag, cmd, .NotFound)
+		let names: List[String] = []
+		for line in outcome.untaggedLines {
+			if let .Some(mb) = try ParseListResponseLine(line, self.limits) {
+				names.Push(mb)
+			}
+		}
+		.Ok(names)
+	}
+
+	/// Selects a mailbox and returns its `MailboxStatus`.
+	pub fun Select(var self, mailbox: String) -> MailboxStatus ! ImapError {
+		try self.EnsureOpen()
+		let tag = self.NextTag()
+		let cmd = try FormatSelectCmd(tag, mailbox)
+		let outcome = try self.ExecuteCommand(tag, cmd, .NotFound)
+		self.selectedMailbox = mailbox
+		.Ok(ParseMailboxStatus(mailbox, outcome.untaggedLines))
+	}
+
+	/// Searches the selected mailbox with RFC 3501 `criteria`, returning matching sequence numbers.
+	pub fun Search(var self, criteria: String) -> List[I64] ! ImapError {
+		try self.EnsureOpen()
+		let tag = self.NextTag()
+		let cmd = try FormatSearchCmd(tag, criteria)
+		let outcome = try self.ExecuteCommand(tag, cmd, .Protocol)
+		let ids: List[I64] = []
+		for line in outcome.untaggedLines {
+			let part = try ParseSearchResponseLine(line)
+			for id in part {
+				if ids.Len() >= IMAP_MAX_ITEMS {
+					return .Err(ImapError.New(.LimitExceeded, "IMAP SEARCH result count exceeds limit"))
+				}
+				ids.Push(id)
+			}
+		}
+		.Ok(ids)
+	}
+
+	/// Fetches `UID`, `RFC822.SIZE`, and `ENVELOPE` summary for message sequence number `seq`.
+	pub fun FetchSummary(var self, seq: I64) -> ImapMessageSummary ! ImapError {
+		try self.EnsureOpen()
+		let tag = self.NextTag()
+		let cmd = try FormatFetchSummaryCmd(tag, seq)
+		let outcome = try self.ExecuteCommand(tag, cmd, .NotFound)
+		for raw in outcome.untaggedRaw {
+			let rawStr = String.FromBytes(raw.AsSlice())
+			if let .Some(pair) = SplitFetchPayload(rawStr) {
+				if pair.seq == seq {
+					return ParseFetchSummaryFromBytes(seq, pair.body, self.limits)
+				}
+			}
+		}
+		.Err(ImapError.New(.NotFound, "no FETCH summary returned for seq " + seq.ToString()))
+	}
+
+	/// Updates message flags (`+FLAGS`, `-FLAGS`, `FLAGS`, or `.SILENT` variants).
+	pub fun Store(var self, seq: I64, mode: String, flags: String) -> Unit ! ImapError {
+		try self.EnsureOpen()
+		let tag = self.NextTag()
+		let cmd = try FormatStoreCmd(tag, seq, mode, flags)
+		_ = try self.ExecuteCommand(tag, cmd, .NotFound)
+		.Ok(.())
+	}
+
+	/// Permanently removes messages marked `\Deleted`, returning expunged sequence numbers.
+	pub fun Expunge(var self) -> List[I64] ! ImapError {
+		try self.EnsureOpen()
+		let tag = self.NextTag()
+		let cmd = try FormatExpungeCmd(tag)
+		let outcome = try self.ExecuteCommand(tag, cmd, .Protocol)
+		let expunged: List[I64] = []
+		for line in outcome.untaggedLines {
+			if let .Some(seq) = ParseExpungeResponseLine(line) {
+				expunged.Push(seq)
+			}
+		}
+		.Ok(expunged)
+	}
+
+	/// Sends `LOGOUT` and closes the underlying connection.
+	pub fun Logout(var self) -> Unit ! ImapError {
+		if self.closed { return .Ok(.()) }
+		let tag = self.NextTag()
+		let cmd = try FormatLogoutCmd(tag)
+		let res = self.ExecuteCommand(tag, cmd, .Protocol)
+		self.Close()
+		match res {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(e)
+		}
+	}
+
+	/// Closes the underlying transport immediately without sending `LOGOUT` (idempotent).
+	pub fun Close(var self) {
+		if self.closed { return }
+		self.closed = true
+		self.wire.transport.Close()
+	}
+}

@@ -1,0 +1,383 @@
+//! Loopback `:0` TLS 1.3 IMAP mock server E2E, adversarial, and 4-worker `--race` tests.
+//! Always closes `listener` before `srvTask.Join()` to avoid hangs on early failure.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.net
+import std.strings
+import std.testing
+import std.time
+import tls
+
+struct MockImapOpts {
+	srvCfg: tls.TlsServerConfig
+	implicitTls: Bool = true
+	startTls: Bool = false
+	rejectLogin: Bool = false
+	injectHugeLiteral: Bool = false
+	useLiteralBody: Bool = false
+	connCount: I64 = 1
+}
+
+struct MockImapResult {
+	failed: Bool
+	usedTls: Bool
+	commands: List[String]
+}
+
+fun MockImapSelfSigned(t: ^testing.Test) -> tls.TlsServerConfig {
+	let sanDns: List[String] = ["localhost"]
+	let sanIps: List[String] = ["127.0.0.1"]
+	var cfg = t.AssertOk(tls.TlsServerConfig.SelfSignedEd25519("localhost", sanDns, sanIps))
+	cfg.readTimeoutMs = 5000
+	cfg.writeTimeoutMs = 5000
+	cfg
+}
+
+fun MockImapListen(t: ^testing.Test) -> net.TcpListener {
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)
+	t.AssertOk(net.TcpListener.Listen(addr))
+}
+
+fun MockServeSession(tcp: net.TcpStream, opts: MockImapOpts) -> MockImapResult {
+	var conn = tcp
+	conn.SetReadTimeout(time.Duration.FromMillis(5000))
+	conn.SetWriteTimeout(time.Duration.FromMillis(5000))
+	var tr = ImapTransport.Plain(conn)
+	var usedTls = false
+	var failed = false
+	let cmds: List[String] = []
+	let limits = ImapLimits{ maxLineBytes: 65536; maxLiteralBytes: 16777216; timeoutMs: 5000 }
+
+	if opts.implicitTls {
+		match tr {
+			.Plain(s) => {
+				match tls.TlsServer.Accept(s, opts.srvCfg) {
+					.Ok(ts) => {
+						tr = ImapTransport.Tls(ts)
+						usedTls = true
+					}
+					.Err(_) => {
+						tr.Close()
+						return MockImapResult{ failed: true; usedTls: false; commands: cmds }
+					}
+				}
+			}
+			.Tls(_) => {}
+		}
+	}
+
+	var reader = ImapWireReader.New(tr)
+	match reader.transport.WriteBytes(b"* OK [CAPABILITY IMAP4rev1 STARTTLS] mock ready\r\n") {
+		.Ok(_) => {}
+		.Err(_) => {
+			reader.transport.Close()
+			return MockImapResult{ failed: true; usedTls: usedTls; commands: cmds }
+		}
+	}
+
+	var done = false
+	for !done {
+		let lineBytes = match reader.ReadLine(limits) {
+			.Ok(b) => b
+			.Err(_) => {
+				failed = true
+				break
+			}
+		}
+		let line = String.FromBytes(lineBytes.AsSlice())
+		cmds.Push(line)
+		var sp: I64 = -1
+		var k: I64 = 0
+		for k < lineBytes.Len() {
+			if lineBytes[k] == 32u8 {
+				sp = k
+				break
+			}
+			k += 1
+		}
+		if sp <= 0 {
+			failed = true
+			break
+		}
+		let tag = String.FromBytes(lineBytes.AsSlice()[0..sp])
+		let rest = String.FromBytes(lineBytes.AsSlice()[sp + 1..lineBytes.Len()])
+		let upper = rest.ToAsciiUpper()
+		var resp = tag + " BAD unsupported\r\n"
+		var upgradeAfter = false
+
+		if upper.StartsWith("STARTTLS") && opts.startTls {
+			resp = tag + " OK Begin TLS negotiation now\r\n"
+			upgradeAfter = true
+		} else if upper.StartsWith("LOGIN ") {
+			if opts.rejectLogin {
+				resp = tag + " NO [AUTHENTICATIONFAILED] invalid credentials\r\n"
+			} else {
+				resp = tag + " OK LOGIN completed\r\n"
+			}
+		} else if upper.StartsWith("LIST ") {
+			resp = "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren) \"/\" \"Sent Items\"\r\n" + tag + " OK LIST completed\r\n"
+		} else if upper.StartsWith("SELECT ") {
+			resp = "* 3 EXISTS\r\n* 1 RECENT\r\n* OK [UIDVALIDITY 424242] UIDs valid\r\n" + tag + " OK [READ-WRITE] SELECT completed\r\n"
+		} else if upper.StartsWith("SEARCH ") {
+			resp = "* SEARCH 1 3\r\n" + tag + " OK SEARCH completed\r\n"
+		} else if upper.StartsWith("FETCH ") {
+			if opts.injectHugeLiteral {
+				resp = "* 1 FETCH (BODY[] {999999999}\r\n"
+			} else if opts.useLiteralBody {
+				let hdr = "Subject: Mock Literal Mail\r\nFrom: Sender <sender@example.com>\r\n\r\n"
+				resp = "* 1 FETCH (UID 77 RFC822.SIZE 512 BODY[HEADER.FIELDS (SUBJECT FROM)] {" + hdr.Len().ToString() + "}\r\n" + hdr + ")\r\n" + tag + " OK FETCH completed\r\n"
+			} else {
+				resp = "* 1 FETCH (UID 101 RFC822.SIZE 2048 ENVELOPE (\"Wed, 23 Dec 2026 10:00:00 +0000\" \"Welcome to Lin IMAP\" ((\"Alice\" NIL \"alice\" \"example.com\")) NIL NIL NIL NIL NIL NIL \"<1@example.com>\"))\r\n" + tag + " OK FETCH completed\r\n"
+			}
+		} else if upper.StartsWith("STORE ") {
+			resp = "* 1 FETCH (FLAGS (\\Seen \\Deleted))\r\n" + tag + " OK STORE completed\r\n"
+		} else if upper.StartsWith("EXPUNGE") {
+			resp = "* 1 EXPUNGE\r\n" + tag + " OK EXPUNGE completed\r\n"
+		} else if upper.StartsWith("LOGOUT") {
+			resp = "* BYE IMAP mock logging out\r\n" + tag + " OK LOGOUT completed\r\n"
+			done = true
+		}
+
+		match reader.transport.WriteBytes(resp.Bytes()) {
+			.Ok(_) => {}
+			.Err(_) => {
+				failed = true
+				break
+			}
+		}
+		if upgradeAfter {
+			match reader.transport {
+				.Plain(s) => {
+					match tls.TlsServer.Accept(s, opts.srvCfg) {
+						.Ok(ts) => {
+							reader = ImapWireReader.New(ImapTransport.Tls(ts))
+							usedTls = true
+						}
+						.Err(_) => {
+							failed = true
+							break
+						}
+					}
+				}
+				.Tls(_) => {
+					failed = true
+					break
+				}
+			}
+		}
+	}
+
+	reader.transport.Close()
+	MockImapResult{ failed: failed; usedTls: usedTls; commands: cmds }
+}
+
+fun MockServeMany(listener: net.TcpListener, opts: MockImapOpts) -> I64 {
+	var okCount: I64 = 0
+	var i: I64 = 0
+	for i < opts.connCount {
+		var ln = listener
+		match ln.Accept() {
+			.Ok(tcp) => {
+				let res = MockServeSession(tcp, opts)
+				if !res.failed {
+					okCount += 1
+				}
+			}
+			.Err(_) => {
+				i = opts.connCount
+			}
+		}
+		i += 1
+	}
+	okCount
+}
+
+// Per C19, place the 4-worker concurrency `--race` test first.
+@Test
+fun TestConcurrentFourClientsRaceSafe(t: ^testing.Test) {
+	let srvCfg = MockImapSelfSigned(t)
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var listener = MockImapListen(t)
+	let port = listener.Port() as I64
+	let opts = MockImapOpts{ srvCfg: srvCfg; implicitTls: true; connCount: 4 }
+	let srvTask = spawn { MockServeMany(listener, opts) }
+
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let workerCert = certPem
+		tasks.Push(spawn {
+			let limits = ImapLimits{ maxLineBytes: 65536; maxLiteralBytes: 16777216; timeoutMs: 5000 }
+			var ok = false
+			match ImapClient.ConnectTlsWithConfig("127.0.0.1", port, limits, "localhost", workerCert) {
+				.Ok(c) => {
+					var cli = c
+					if let .Ok(_) = cli.Login("alice", "secret") {
+						if let .Ok(mb) = cli.Select("INBOX") {
+							if let .Ok(sum) = cli.FetchSummary(1) {
+								if let .Ok(_) = cli.Logout() {
+									if mb.exists == 3 && sum.uid == 101u64 {
+										ok = true
+									}
+								}
+							}
+						}
+					}
+					cli.Close()
+				}
+				.Err(_) => {}
+			}
+			ok
+		})
+		w += 1
+	}
+
+	var passed: I64 = 0
+	for task in tasks {
+		if task.Join() {
+			passed += 1
+		}
+	}
+	listener.Close()
+	let srvOk = srvTask.Join()
+	t.Equal(passed, 4)
+	t.Equal(srvOk, 4)
+}
+
+@Test
+fun TestE2eImapsFullCommandLifecycle(t: ^testing.Test) {
+	let srvCfg = MockImapSelfSigned(t)
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var listener = MockImapListen(t)
+	let port = listener.Port() as I64
+	let opts = MockImapOpts{ srvCfg: srvCfg; implicitTls: true; connCount: 1 }
+	let srvTask = spawn { MockServeMany(listener, opts) }
+
+	let limits = ImapLimits{ maxLineBytes: 65536; maxLiteralBytes: 16777216; timeoutMs: 5000 }
+	var cli = t.AssertOk(ImapClient.ConnectTlsWithConfig("127.0.0.1", port, limits, "localhost", certPem))
+	t.Assert(cli.IsTls(), "expected active TLS transport")
+	t.AssertOk(cli.Login("alice", "s3cr3t"))
+	let mailboxes = t.AssertOk(cli.List("", "*"))
+	t.Equal(mailboxes.Len(), 2)
+	t.Equal(mailboxes[0], "INBOX")
+	t.Equal(mailboxes[1], "Sent Items")
+	let st = t.AssertOk(cli.Select("INBOX"))
+	t.Equal(st.exists, 3)
+	t.Equal(st.recent, 1)
+	t.Equal(st.uidValidity, 424242u64)
+	let hits = t.AssertOk(cli.Search("UNSEEN"))
+	t.Equal(hits.Len(), 2)
+	t.Equal(hits[0], 1)
+	t.Equal(hits[1], 3)
+	let sum = t.AssertOk(cli.FetchSummary(1))
+	t.Equal(sum.seq, 1)
+	t.Equal(sum.uid, 101u64)
+	t.Equal(sum.size, 2048)
+	t.Equal(sum.subject, "Welcome to Lin IMAP")
+	t.Equal(sum.from, "Alice <alice@example.com>")
+	t.AssertOk(cli.Store(1, "+FLAGS", "\\Deleted"))
+	let expunged = t.AssertOk(cli.Expunge())
+	t.Equal(expunged.Len(), 1)
+	t.Equal(expunged[0], 1)
+	t.AssertOk(cli.Logout())
+	cli.Close() // idempotent
+
+	listener.Close()
+	let srvOk = srvTask.Join()
+	t.Equal(srvOk, 1)
+}
+
+@Test
+fun TestE2eStartTlsWithLiteralFetch(t: ^testing.Test) {
+	let srvCfg = MockImapSelfSigned(t)
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var listener = MockImapListen(t)
+	let port = listener.Port() as I64
+	let opts = MockImapOpts{
+		srvCfg: srvCfg
+		implicitTls: false
+		startTls: true
+		useLiteralBody: true
+		connCount: 1
+	}
+	let srvTask = spawn { MockServeMany(listener, opts) }
+
+	let limits = ImapLimits{ maxLineBytes: 65536; maxLiteralBytes: 16777216; timeoutMs: 5000 }
+	var cli = t.AssertOk(ImapClient.ConnectStartTlsWithConfig("127.0.0.1", port, limits, "localhost", certPem))
+	t.Assert(cli.IsTls(), "expected upgraded TLS transport")
+	t.AssertOk(cli.Login("bob", "pass"))
+	_ = t.AssertOk(cli.Select("INBOX"))
+	let sum = t.AssertOk(cli.FetchSummary(1))
+	t.Equal(sum.uid, 77u64)
+	t.Equal(sum.subject, "Mock Literal Mail")
+	t.Equal(sum.from, "Sender <sender@example.com>")
+	t.AssertOk(cli.Logout())
+
+	listener.Close()
+	let srvOk = srvTask.Join()
+	t.Equal(srvOk, 1)
+}
+
+@Test
+fun TestE2eAuthRejectAndHugeLiteralReject(t: ^testing.Test) {
+	let srvCfg = MockImapSelfSigned(t)
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+
+	// 1. Auth rejection -> .Auth
+	var ln1 = MockImapListen(t)
+	let p1 = ln1.Port() as I64
+	let o1 = MockImapOpts{
+		srvCfg: srvCfg
+		implicitTls: true
+		rejectLogin: true
+		connCount: 1
+	}
+	let t1 = spawn { MockServeMany(ln1, o1) }
+	let limits = ImapLimits{ maxLineBytes: 65536; maxLiteralBytes: 16777216; timeoutMs: 5000 }
+	var c1 = t.AssertOk(ImapClient.ConnectTlsWithConfig("127.0.0.1", p1, limits, "localhost", certPem))
+	match c1.Login("alice", "wrong") {
+		.Ok(_) => t.Assert(false, "expected auth failure")
+		.Err(e) => t.Assert(e.kind.EqKind(.Auth), "expected Auth error")
+	}
+	c1.Close()
+	ln1.Close()
+	_ = t1.Join()
+
+	// 2. Huge literal `{999999999}` -> .LimitExceeded
+	var ln2 = MockImapListen(t)
+	let p2 = ln2.Port() as I64
+	let o2 = MockImapOpts{
+		srvCfg: srvCfg
+		implicitTls: true
+		injectHugeLiteral: true
+		connCount: 1
+	}
+	let t2 = spawn { MockServeMany(ln2, o2) }
+	var c2 = t.AssertOk(ImapClient.ConnectTlsWithConfig("127.0.0.1", p2, limits, "localhost", certPem))
+	match c2.FetchSummary(1) {
+		.Ok(_) => t.Assert(false, "expected huge literal rejection")
+		.Err(e) => t.Assert(e.kind.EqKind(.LimitExceeded), "expected LimitExceeded")
+	}
+	c2.Close()
+	ln2.Close()
+	_ = t2.Join()
+}
+
+@Test
+fun TestE2eTlsHostnameMismatchRejected(t: ^testing.Test) {
+	let srvCfg = MockImapSelfSigned(t)
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var ln = MockImapListen(t)
+	let port = ln.Port() as I64
+	let opts = MockImapOpts{ srvCfg: srvCfg; implicitTls: true; connCount: 1 }
+	let srvTask = spawn { MockServeMany(ln, opts) }
+
+	let limits = ImapLimits{ maxLineBytes: 65536; maxLiteralBytes: 16777216; timeoutMs: 5000 }
+	match ImapClient.ConnectTlsWithConfig("127.0.0.1", port, limits, "evil.example.com", certPem) {
+		.Ok(_) => t.Assert(false, "hostname mismatch must fail")
+		.Err(e) => t.Assert(e.kind.EqKind(.Tls), "expected Tls error")
+	}
+	ln.Close()
+	_ = srvTask.Join()
+}

@@ -1,0 +1,90 @@
+//! Structured IMAP error types and resource budget limits (P3/P4).
+
+/// Categories of errors returned by the pure-Lin IMAP parser and client.
+pub enum ImapErrorKind {
+	InvalidInput
+	Auth
+	NotFound
+	Protocol
+	LimitExceeded
+	Timeout
+	Tls
+	Io
+}
+
+/// Structured IMAP error carrying a stable category and human-readable message.
+pub struct ImapError {
+	pub kind: ImapErrorKind
+	pub message: String
+}
+
+def ImapErrorKind {
+	/// Returns a stable lowercase label for this error kind.
+	pub fun AsString(self) -> String {
+		match self {
+			.InvalidInput => "invalid_input"
+			.Auth => "auth"
+			.NotFound => "not_found"
+			.Protocol => "protocol"
+			.LimitExceeded => "limit_exceeded"
+			.Timeout => "timeout"
+			.Tls => "tls"
+			.Io => "io"
+		}
+	}
+
+	/// Returns `true` if `self` and `other` represent the same error kind.
+	pub fun EqKind(self, other: ImapErrorKind) -> Bool {
+		self.AsString() == other.AsString()
+	}
+}
+
+def ImapError {
+	/// Constructs a new structured IMAP error.
+	pub fun New(kind: ImapErrorKind, message: String) -> ImapError {
+		ImapError{ kind: kind; message: message }
+	}
+}
+
+def ImapError: ToString {
+	pub fun ToString(self) -> String {
+		"imap(" + self.kind.AsString() + "): " + self.message
+	}
+}
+
+/// Pre-allocation resource and timeout limits enforced by the parser and client.
+pub struct ImapLimits {
+	pub maxLineBytes: I64 = 65536
+	pub maxLiteralBytes: I64 = 16777216
+	pub timeoutMs: I64 = 15000
+}
+
+/// Maximum nesting depth permitted by the Flat Arena IMAP list parser.
+pub const IMAP_MAX_DEPTH: I64 = 64
+
+/// Maximum number of Flat Arena nodes allocated while parsing a single response.
+pub const IMAP_MAX_ARENA_NODES: I64 = 16384
+
+/// Maximum number of mailbox or message entries accepted in a single command response.
+pub const IMAP_MAX_ITEMS: I64 = 100000
+
+def ImapLimits {
+	/// Returns default IMAP safety limits (64 KiB line, 16 MiB literal, 15s timeout).
+	pub fun Default() -> ImapLimits {
+		ImapLimits{}
+	}
+
+	/// Validates that configured limits are positive and non-negative as required.
+	pub fun Validate(self) -> Unit ! ImapError {
+		if self.maxLineBytes <= 0 {
+			return .Err(ImapError.New(.InvalidInput, "maxLineBytes must be > 0"))
+		}
+		if self.maxLiteralBytes < 0 {
+			return .Err(ImapError.New(.InvalidInput, "maxLiteralBytes must be >= 0"))
+		}
+		if self.timeoutMs <= 0 {
+			return .Err(ImapError.New(.InvalidInput, "timeoutMs must be > 0"))
+		}
+		.Ok(.())
+	}
+}

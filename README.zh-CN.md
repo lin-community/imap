@@ -1,0 +1,85 @@
+# imap
+
+面向 [Lin](https://github.com/linlang-dev/lin) `>=0.20.0` 的纯 Lin **IMAP4rev1/rev2** 客户端（`RFC 3501` / `RFC 9051`）：包含 **Sans-IO 扁平 Arena** 响应/字面量解析器，以及基于 `lin-community/tls`（`>=0.2.1`）的强校验 **TLS 1.3** IMAPS/STARTTLS 传输层。非测试源码零 `std.ffi`、`@Extern`、`@Link` 与 `unsafe`（`[pure]`）。
+
+## 核心特性
+
+- **Sans-IO 纯核心**（`src/errors.lin`、`src/types.lin`、`src/protocol.lin`、`src/arena.lin`）：
+  - 无 IO、无系统时钟、无全局可变状态，天然兼容 `wasm32` / `js` 目标。
+  - `ParseResponseLine(line, limits)` 准确识别 `TaggedOk`、`TaggedNo`、`TaggedBad`、`Untagged`、`Continuation`，兼容 `\r\n` 与 `\n`，并拒绝行内嵌 CR/LF/NUL 走私。
+  - **扁平 Arena（`ImapArena`）**：全部节点通过 `I32` 索引连接（零自递归值枚举），安全解析 `LIST` 与 `FETCH` / `ENVELOPE` 嵌套列表（硬顶 `IMAP_MAX_DEPTH = 64`、`IMAP_MAX_ARENA_NODES = 16384`）。
+  - **分配前字面量长度防线**：伪造超大 `{999999999}` 或溢出字面量长度在分配任何缓冲前即返回 `.LimitExceeded`。
+  - 严格拦截 tag、用户名、密码、邮箱名、搜索条件、flags 与 store 模式中的 CRLF / NUL / 控制字符注入。
+- **目标门控 TLS 1.3 客户端**（`@file:When(BuildTarget.HAS_NET)`：`src/transport.lin`、`src/client.lin`）：
+  - 提供 `ConnectTls` / `ConnectTlsWithConfig`（隐式 IMAPS）与 `ConnectStartTls` / `ConnectStartTlsWithConfig`（显式 `STARTTLS` 升级并清空明文预读缓冲）。
+  - 强制 `insecureSkipVerify = false`，握手失败绝不回退明文。
+  - 覆盖核心命令：`Login`、`List`、`Select`、`Search`、`FetchSummary`、`Store`、`Expunge`、`Logout` 与幂等 `Close`。
+
+## 安装
+
+在 `lin.toml` 中添加依赖：
+
+```toml
+[dependencies]
+"lin-community/imap" = ">=0.1.0"
+```
+
+## 快速上手
+
+### Sans-IO 响应解析与命令构造
+
+```lin
+import imap
+
+let limits = imap.ImapLimits.Default()
+let cmd = try imap.FormatSelectCmd("A1", "INBOX")
+
+match try imap.ParseResponseLine("A1 OK [READ-WRITE] SELECT completed\r\n", limits) {
+	.TaggedOk(tag, text) => Println(tag + ": " + text)
+	_ => {}
+}
+```
+
+### IMAPS / STARTTLS 客户端
+
+```lin
+import imap
+
+let limits = imap.ImapLimits.Default()
+var cli = try imap.ImapClient.ConnectTls("imap.example.com", 993, limits)
+defer { cli.Close() }
+
+try cli.Login("alice@example.com", "app-password")
+let status = try cli.Select("INBOX")
+let hits = try cli.Search("UNSEEN")
+if hits.Len() > 0 {
+	let summary = try cli.FetchSummary(hits[0])
+	Println(summary.subject + " from " + summary.from)
+}
+try cli.Logout()
+```
+
+需要指定自定义 SNI 域名或根证书 PEM 时，请调用 `ImapClient.ConnectTlsWithConfig(host, port, limits, serverName, rootCaPem)` 或 `ImapClient.ConnectStartTlsWithConfig(host, port, limits, serverName, rootCaPem)`。
+
+## 性能基线
+
+基于 `Lin 0.20.2`（`aarch64-macos`，`lin bench . --samples 5 --time 200ms`）实测：
+
+| 基准测试 | Median | Mean | 吞吐 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `BenchParseTaggedOk` | 2.2 us | 2.2 us | - | 44 B | 2 |
+| `BenchParseFetchEnvelope` | 42.3 us | 40.6 us | - | 3.2 KB | 25 |
+| `BenchParseLiteral16KB` | 32.3 us | 34.8 us | 483.3 MB/s | 32.8 KB | 14 |
+| `BenchFormatSelectCmd` | 3.5 us | 3.6 us | - | 108 B | 3 |
+
+说明：`BenchParseLiteral16KB` 当前会将输入切片拷贝进 `ImapArena.source` 以在零 `unsafe` 前提下保持 Arena 自包含所有权（因此单次分配约为载荷的 2 倍）。
+
+## 已知限制（Known Limitations）
+
+- 不包含 IMAP `IDLE` 推送长连接与服务端实现。
+- 不做 MIME 多段附件深层解码与 RFC 2047 邮件头解码；`FetchSummary` 仅从 `ENVELOPE` 或字面量 `BODY[HEADER.FIELDS (SUBJECT FROM)]` 提取 `UID`、`RFC822.SIZE`、`subject` 与 `from`。
+- 依赖 `lin-community/tls`（`>=0.2.1`），仅支持 **TLS 1.3**（不支持旧版 TLS 1.2 服务端）；Windows 下系统证书库非 PEM 文件，需显式传入导出的 CA PEM。
+
+## 许可证
+
+Apache-2.0 — 详见 [LICENSE](LICENSE)。

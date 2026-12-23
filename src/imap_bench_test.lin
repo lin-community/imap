@@ -1,0 +1,79 @@
+//! Benchmarks for IMAP response parsing, ENVELOPE Arena decoding, 16 KiB literal framing,
+//! and SELECT command formatting (Spec 38 E2-5).
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchParseTaggedOk(b: ^testing.Bench) {
+	let samples: List[String] = ["A001 OK [READ-WRITE] SELECT completed\r\n", "A002 OK LOGIN completed\r\n", "A003 OK [CAPABILITY IMAP4rev1 STARTTLS] ready\r\n", "A004 OK FETCH completed\r\n"]
+	let limits = ImapLimits.Default()
+	let tick = box 0
+	b.Iter(() => {
+		let idx = *tick % samples.Len()
+		*tick = *tick + 1
+		let res = ParseResponseLine(samples[idx], limits)
+		match res {
+			.Ok(r) => b.Keep(r)
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchParseFetchEnvelope(b: ^testing.Bench) {
+	let samples: List[String] = ["12 FETCH (UID 9001 RFC822.SIZE 4280 ENVELOPE (\"Mon, 7 Feb 1994 21:52:25 -0800\" \"Weekly Status Update\" ((\"Alice Smith\" NIL \"alice\" \"example.com\")) NIL NIL ((NIL NIL \"bob\" \"example.org\")) NIL NIL NIL \"<m1@example.com>\"))", "13 FETCH (UID 9002 RFC822.SIZE 8192 ENVELOPE (\"Tue, 8 Feb 1994 09:12:00 -0800\" \"Release \\\"0.1.0\\\" Ready\" ((\"Bob\" NIL \"bob\" \"example.org\")) NIL NIL ((NIL NIL \"team\" \"example.com\")) NIL NIL NIL \"<m2@example.org>\"))"]
+	let limits = ImapLimits.Default()
+	let tick = box 0
+	b.Iter(() => {
+		let idx = *tick % samples.Len()
+		*tick = *tick + 1
+		if let .Some(pair) = SplitFetchPayload(samples[idx]) {
+			match ParseFetchSummaryFromBytes(pair.seq, pair.body, limits) {
+				.Ok(summary) => b.Keep(summary)
+				.Err(_) => {}
+			}
+		}
+	})
+}
+
+@Bench
+fun BenchParseLiteral16KB(b: ^testing.Bench) {
+	let body = List[U8].WithCapacity(16384)
+	let header = b"Subject: Bench 16KB\r\nFrom: bench@example.com\r\n\r\n"
+	body.AppendSlice(header)
+	var i: I64 = body.Len()
+	for i < 16384 {
+		body.Push((65 + i % 26) as U8)
+		i += 1
+	}
+	let msg = List[U8].WithCapacity(16500)
+	let prefix = "(UID 55 RFC822.SIZE 16384 BODY[HEADER.FIELDS (SUBJECT FROM)] {16384}\r\n"
+	msg.AppendSlice(prefix.Bytes())
+	msg.AppendSlice(body.AsSlice())
+	msg.Push(41u8) // ')'
+	let limits = ImapLimits.Default()
+	b.SetBytes(16384)
+	b.Iter(() => {
+		match ParseFetchSummaryFromBytes(5, msg.AsSlice(), limits) {
+			.Ok(summary) => b.Keep(summary)
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchFormatSelectCmd(b: ^testing.Bench) {
+	let mailboxes: List[String] = ["INBOX", "Sent Messages", "Projects/\"Lin\"\\Core", "Archive/2026"]
+	let tags: List[String] = ["A1", "A2", "A3", "A4"]
+	let tick = box 0
+	b.Iter(() => {
+		let idx = *tick % mailboxes.Len()
+		*tick = *tick + 1
+		match FormatSelectCmd(tags[idx], mailboxes[idx]) {
+			.Ok(cmd) => b.Keep(cmd)
+			.Err(_) => {}
+		}
+	})
+}

@@ -1,0 +1,351 @@
+//! Target-gated (`BuildTarget.HAS_NET`) plaintext / TLS 1.3 IMAP transport over `std.net` and `tls`.
+//!
+//! Enforces strict certificate & hostname verification (`insecureSkipVerify = false`) for both
+//! implicit IMAPS and explicit STARTTLS upgrades, never downgrading to plaintext on failure.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.io
+import std.net
+import std.strings
+import std.time
+import tls
+
+/// Active IMAP wire transport: plaintext TCP (pre-STARTTLS) or verified TLS 1.3.
+pub enum ImapTransport {
+	Plain(net.TcpStream)
+	Tls(tls.TlsStream)
+}
+
+fun MapIoError(op: String, e: io.IoError) -> ImapError {
+	if e.kind == .TimedOut {
+		return ImapError.New(.Timeout, op + " timed out: " + e.ToString())
+	}
+	ImapError.New(.Io, op + " failed: " + e.ToString())
+}
+
+fun MapTlsError(op: String, msg: String) -> ImapError {
+	if msg.Contains("timed out") {
+		return ImapError.New(.Timeout, op + " timed out: " + msg)
+	}
+	ImapError.New(.Tls, op + " failed: " + msg)
+}
+
+def ImapTransport {
+	/// Returns `true` when the transport is encrypted with TLS 1.3.
+	pub fun IsTls(self) -> Bool {
+		match self {
+			.Plain(_) => false
+			.Tls(_) => true
+		}
+	}
+
+	/// Upgrades a plaintext TCP transport to verified TLS 1.3 in place.
+	pub fun UpgradeTls(var self, verifyName: String, rootCaPem: String, limits: ImapLimits) -> Unit ! ImapError {
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				var cfg = tls.TlsClientConfig.Default()
+				cfg.serverName = verifyName
+				cfg.insecureSkipVerify = false
+				cfg.readTimeoutMs = limits.timeoutMs
+				cfg.writeTimeoutMs = limits.timeoutMs
+				if rootCaPem.Len() > 0 {
+					match cfg.AddRootCaPem(rootCaPem) {
+						.Ok(_) => {}
+						.Err(e) => {
+							tcp.Close()
+							return .Err(ImapError.New(.InvalidInput, "invalid TLS root CA PEM: " + e))
+						}
+					}
+				}
+				match tls.TlsClient.Handshake(tcp, verifyName, cfg) {
+					.Ok(stream) => {
+						*self = ImapTransport.Tls(stream)
+						.Ok(.())
+					}
+					.Err(e) => {
+						tcp.Close()
+						if e.Contains("timed out") {
+							.Err(ImapError.New(.Timeout, "TLS handshake timed out: " + e))
+						} else {
+							.Err(ImapError.New(.Tls, "TLS handshake failed: " + e))
+						}
+					}
+				}
+			}
+			.Tls(_) => .Err(ImapError.New(.Protocol, "TLS transport already active"))
+		}
+	}
+
+	/// Appends up to `max` bytes from the wire into `buf`. Returns `0` on clean EOF.
+	pub fun ReadInto(var self, buf: List[U8], max: I64) -> I64 ! ImapError {
+		if max < 0 { return .Err(ImapError.New(.InvalidInput, "negative read limit")) }
+		if max == 0 { return .Ok(0) }
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				let res = tcp.Read(buf, max)
+				*self = ImapTransport.Plain(tcp)
+				match res {
+					.Ok(n) => .Ok(n)
+					.Err(e) => .Err(MapIoError("IMAP read", e))
+				}
+			}
+			.Tls(s) => {
+				var ts = s
+				let res = ts.Read(max)
+				*self = ImapTransport.Tls(ts)
+				match res {
+					.Ok(chunk) => {
+						if chunk.Len() > 0 {
+							buf.AppendSlice(chunk.AsSlice())
+						}
+						.Ok(chunk.Len())
+					}
+					.Err(msg) => .Err(MapTlsError("IMAP TLS read", msg))
+				}
+			}
+		}
+	}
+
+	/// Writes all bytes of `data` to the transport.
+	pub fun WriteBytes(var self, data: Slice[U8]) -> Unit ! ImapError {
+		if data.Len() == 0 { return .Ok(.()) }
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				var pos: I64 = 0
+				for pos < data.Len() {
+					let chunk = data[pos..data.Len()]
+					match tcp.Write(chunk) {
+						.Ok(n) => {
+							if n <= 0 {
+								*self = ImapTransport.Plain(tcp)
+								return .Err(ImapError.New(.Io, "IMAP write returned 0 bytes"))
+							}
+							pos += n
+						}
+						.Err(e) => {
+							*self = ImapTransport.Plain(tcp)
+							return .Err(MapIoError("IMAP write", e))
+						}
+					}
+				}
+				*self = ImapTransport.Plain(tcp)
+				.Ok(.())
+			}
+			.Tls(s) => {
+				var ts = s
+				let owned: List[U8] = []
+				owned.AppendSlice(data)
+				let res = ts.WriteAll(owned)
+				*self = ImapTransport.Tls(ts)
+				match res {
+					.Ok(_) => .Ok(.())
+					.Err(msg) => .Err(MapTlsError("IMAP TLS write", msg))
+				}
+			}
+		}
+	}
+
+	/// Closes the underlying TCP or TLS stream (idempotent).
+	pub fun Close(var self) {
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				tcp.Close()
+			}
+			.Tls(s) => {
+				var ts = s
+				ts.Close()
+				*self = ImapTransport.Tls(ts)
+			}
+		}
+	}
+}
+
+/// Buffered IMAP wire reader enforcing line and literal budgets before allocation.
+pub struct ImapWireReader {
+	pub transport: ImapTransport
+	buf: List[U8]
+	off: I64
+	chunk: List[U8]
+}
+
+def ImapWireReader {
+	/// Wraps `transport` in a bounded buffered reader.
+	pub fun New(transport: ImapTransport) -> ImapWireReader {
+		let b: List[U8] = []
+		let c: List[U8] = []
+		ImapWireReader{
+			transport: transport
+			buf: b
+			off: 0
+			chunk: c
+		}
+	}
+
+	fun Compact(var self) {
+		if self.off == 0 { return }
+		if self.off >= self.buf.Len() {
+			self.buf.Clear()
+			self.off = 0
+			return
+		}
+		if self.off >= 4096 {
+			let remain = self.buf.Len() - self.off
+			let next = List[U8].WithCapacity(remain)
+			next.AppendSlice(self.buf.AsSlice()[self.off..self.buf.Len()])
+			self.buf = next
+			self.off = 0
+		}
+	}
+
+	fun Fill(var self, maxRead: I64) -> I64 ! ImapError {
+		self.Compact()
+		self.chunk.Clear()
+		let n = try self.transport.ReadInto(self.chunk, maxRead)
+		if n > 0 {
+			self.buf.AppendSlice(self.chunk.AsSlice())
+		}
+		.Ok(n)
+	}
+
+	/// Reads a single CRLF/LF-terminated line without trailing line endings.
+	/// Rejects lines longer than `limits.maxLineBytes` before retaining them.
+	pub fun ReadLine(var self, limits: ImapLimits) -> List[U8] ! ImapError {
+		let maxRaw = limits.maxLineBytes + 2
+		var scanPos = self.off
+		for true {
+			let len = self.buf.Len()
+			let avail = len - self.off
+			for scanPos < len {
+				if self.buf[scanPos] == 10u8 {
+					var end = scanPos
+					if end > self.off && self.buf[end - 1] == 13u8 {
+						end -= 1
+					}
+					let lineLen = end - self.off
+					if lineLen > limits.maxLineBytes {
+						return .Err(ImapError.New(.LimitExceeded, "IMAP line exceeds maxLineBytes"))
+					}
+					let out = List[U8].WithCapacity(lineLen)
+					out.AppendSlice(self.buf.AsSlice()[self.off..end])
+					self.off = scanPos + 1
+					self.Compact()
+					return .Ok(out)
+				}
+				if scanPos - self.off >= maxRaw {
+					return .Err(ImapError.New(.LimitExceeded, "IMAP line exceeds maxLineBytes"))
+				}
+				scanPos += 1
+			}
+			if avail >= maxRaw {
+				return .Err(ImapError.New(.LimitExceeded, "IMAP line exceeds maxLineBytes"))
+			}
+			let readCap = if maxRaw - avail < 8192 { maxRaw - avail } else { 8192 }
+			let prevOff = self.off
+			let got = try self.Fill(readCap)
+			if self.off != prevOff || prevOff > 0 {
+				// Recompute scanPos after compaction
+				scanPos = self.off + avail
+			}
+			if got == 0 {
+				return .Err(ImapError.New(.Io, "unexpected EOF reading IMAP line"))
+			}
+		}
+		let empty: List[U8] = []
+		.Ok(empty)
+	}
+
+	/// Reads exactly `n` literal bytes into a fresh buffer (caller must pre-validate `n <= maxLiteralBytes`).
+	pub fun ReadExact(var self, n: I64, limits: ImapLimits) -> List[U8] ! ImapError {
+		if n < 0 || n > limits.maxLiteralBytes {
+			return .Err(ImapError.New(.LimitExceeded, "IMAP literal length exceeds limit"))
+		}
+		let out = List[U8].WithCapacity(n)
+		for out.Len() < n {
+			let avail = self.buf.Len() - self.off
+			let need = n - out.Len()
+			if avail > 0 {
+				let take = if avail < need { avail } else { need }
+				out.AppendSlice(self.buf.AsSlice()[self.off..self.off + take])
+				self.off += take
+				self.Compact()
+			} else {
+				let readCap = if need < 16384 { need } else { 16384 }
+				let got = try self.Fill(readCap)
+				if got == 0 {
+					return .Err(ImapError.New(.Io, "unexpected EOF reading IMAP literal"))
+				}
+			}
+		}
+		.Ok(out)
+	}
+
+	/// Discards any buffered plaintext bytes (used immediately before STARTTLS upgrade).
+	pub fun ResetBuffer(var self) {
+		self.buf.Clear()
+		self.chunk.Clear()
+		self.off = 0
+	}
+}
+
+/// Resolves `host` and connects a TCP stream with bounded timeouts.
+/// When `implicitTls` is `true`, performs verified TLS 1.3 handshake before returning.
+pub fun ConnectImapTransport(host: String, port: I64, limits: ImapLimits, implicitTls: Bool, serverName: String, rootCaPem: String) -> ImapTransport ! ImapError {
+	try limits.Validate()
+	try ValidateCleanText("host", host, false)
+	if port <= 0 || port > 65535 {
+		return .Err(ImapError.New(.InvalidInput, "invalid port: " + port.ToString()))
+	}
+	let ips = match net.Resolve(host) {
+		.Ok(xs) => xs
+		.Err(e) => {
+			// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-047 (macOS getaddrinfo layout bug for localhost)
+			if host.ToAsciiLower() == "localhost" {
+				let loopback: List[net.IpAddr] = [net.IpAddr.LocalhostV4(), net.IpAddr.LocalhostV6()]
+				loopback
+			} else {
+				return .Err(ImapError.New(.Io, "failed to resolve host '" + host + "': " + e.ToString()))
+			}
+		}
+	}
+	if ips.Len() == 0 {
+		return .Err(ImapError.New(.Io, "no addresses resolved for host '" + host + "'"))
+	}
+	let opts = net.ConnectOptions{
+		timeout: time.Duration.FromMillis(limits.timeoutMs)
+		noDelay: true
+		keepAlive: false
+	}
+	var lastErr = ""
+	for ip in ips {
+		let addr = net.SocketAddr.New(ip, port as U16)
+		match net.TcpStream.ConnectWith(addr, opts) {
+			.Ok(s) => {
+				var tcp = s
+				tcp.SetReadTimeout(time.Duration.FromMillis(limits.timeoutMs))
+				tcp.SetWriteTimeout(time.Duration.FromMillis(limits.timeoutMs))
+				_ = tcp.SetNoDelay(true)
+				var tr = ImapTransport.Plain(tcp)
+				if implicitTls {
+					let verifyName = if serverName.Len() > 0 { serverName } else { host }
+					match tr.UpgradeTls(verifyName, rootCaPem, limits) {
+						.Ok(_) => return .Ok(tr)
+						.Err(e) => {
+							tr.Close()
+							return .Err(e)
+						}
+					}
+				}
+				return .Ok(tr)
+			}
+			.Err(e) => {
+				lastErr = e.ToString()
+			}
+		}
+	}
+	.Err(ImapError.New(.Io, "failed to connect to " + host + ":" + port.ToString() + ": " + lastErr))
+}

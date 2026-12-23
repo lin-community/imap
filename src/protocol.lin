@@ -1,0 +1,425 @@
+//! Sans-IO IMAP command formatting, strict injection validation, and response line parser (P1/P3).
+
+import std.strings
+
+/// Validates that `s` contains no CR (`\r`), LF (`\n`), NUL (`\0`), or ASCII control chars.
+@NoGC
+fun HasCtlOrNewline(bytes: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	for i < bytes.Len() {
+		let b = bytes[i]
+		if b < 32u8 || b == 127u8 { return true }
+		i += 1
+	}
+	false
+}
+
+/// Validates an IMAP command tag per RFC 3501 (`tag = 1*<any ASTRING-CHAR except "+">`).
+pub fun ValidateTag(tag: String) -> Unit ! ImapError {
+	let bs = tag.Bytes()
+	if bs.Len() == 0 {
+		return .Err(ImapError.New(.InvalidInput, "IMAP tag must not be empty"))
+	}
+	if bs.Len() > 64 {
+		return .Err(ImapError.New(.LimitExceeded, "IMAP tag exceeds 64 bytes"))
+	}
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		// Reject CTL, SP, '+', '(', ')', '{', '%', '*', '"', '\', ']', DEL
+		if b <= 32u8 || b >= 127u8 || b == 43u8 || b == 40u8 || b == 41u8 || b == 123u8 || b == 37u8 || b == 42u8 || b == 34u8 || b == 92u8 || b == 93u8 {
+			return .Err(ImapError.New(.InvalidInput, "IMAP tag contains invalid character"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Rejects CR/LF/NUL/CTL injection in IMAP string inputs (user, pass, mailbox, reference, pattern).
+pub fun ValidateCleanText(field: String, val: String, allowEmpty: Bool) -> Unit ! ImapError {
+	let bs = val.Bytes()
+	if !allowEmpty && bs.Len() == 0 {
+		return .Err(ImapError.New(.InvalidInput, field + " must not be empty"))
+	}
+	if HasCtlOrNewline(bs) {
+		return .Err(ImapError.New(.InvalidInput, field + " contains forbidden control or CRLF characters"))
+	}
+	.Ok(.())
+}
+
+/// Rejects CR/LF/NUL/CTL injection in SEARCH criteria.
+pub fun ValidateSearchCriteria(criteria: String) -> Unit ! ImapError {
+	try ValidateCleanText("search criteria", criteria, false)
+	let trimmed = criteria.Trim()
+	if trimmed.Len() == 0 {
+		return .Err(ImapError.New(.InvalidInput, "search criteria must not be blank"))
+	}
+	.Ok(.())
+}
+
+/// Escapes `\` and `"` and wraps `val` in double quotes for IMAP quoted-string encoding.
+pub fun QuoteImapString(val: String) -> String {
+	let bs = val.Bytes()
+	let out = List[U8].WithCapacity(bs.Len() + 2)
+	out.Push(34u8)
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b == 34u8 || b == 92u8 {
+			out.Push(92u8)
+		}
+		out.Push(b)
+		i += 1
+	}
+	out.Push(34u8)
+	String.FromBytes(out.AsSlice())
+}
+
+/// Appends an IMAP quoted string directly into an existing `StringBuilder` to avoid extra allocations.
+fun AppendQuoted(sb: StringBuilder, val: String) {
+	let bs = val.Bytes()
+	sb.Append("\"")
+	var needsEscape = false
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b == 34u8 || b == 92u8 {
+			needsEscape = true
+			break
+		}
+		i += 1
+	}
+	if !needsEscape {
+		sb.Append(val)
+		sb.Append("\"")
+		return
+	}
+	let escaped = List[U8].WithCapacity(bs.Len() + 4)
+	i = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b == 34u8 || b == 92u8 {
+			escaped.Push(92u8)
+		}
+		escaped.Push(b)
+		i += 1
+	}
+	sb.Append(String.FromBytes(escaped.AsSlice()))
+	sb.Append("\"")
+}
+
+/// Formats `<tag> SELECT "<mailbox>"\r\n`, rejecting invalid tags and CRLF/CTL injection.
+pub fun FormatSelectCmd(tag: String, mailbox: String) -> String ! ImapError {
+	try ValidateTag(tag)
+	try ValidateCleanText("mailbox", mailbox, false)
+	let sb = StringBuilder.New()
+	sb.Append(tag)
+	sb.Append(" SELECT ")
+	AppendQuoted(sb, mailbox)
+	sb.Append("\r\n")
+	.Ok(sb.Build())
+}
+
+/// Formats `<tag> LOGIN "<user>" "<pass>"\r\n`, rejecting CRLF/CTL injection.
+pub fun FormatLoginCmd(tag: String, user: String, pass: String) -> String ! ImapError {
+	try ValidateTag(tag)
+	try ValidateCleanText("username", user, false)
+	try ValidateCleanText("password", pass, false)
+	let sb = StringBuilder.New()
+	sb.Append(tag)
+	sb.Append(" LOGIN ")
+	AppendQuoted(sb, user)
+	sb.Append(" ")
+	AppendQuoted(sb, pass)
+	sb.Append("\r\n")
+	.Ok(sb.Build())
+}
+
+/// Formats `<tag> LIST "<reference>" "<pattern>"\r\n`.
+pub fun FormatListCmd(tag: String, reference: String, pattern: String) -> String ! ImapError {
+	try ValidateTag(tag)
+	try ValidateCleanText("list reference", reference, true)
+	try ValidateCleanText("list pattern", pattern, false)
+	let sb = StringBuilder.New()
+	sb.Append(tag)
+	sb.Append(" LIST ")
+	AppendQuoted(sb, reference)
+	sb.Append(" ")
+	AppendQuoted(sb, pattern)
+	sb.Append("\r\n")
+	.Ok(sb.Build())
+}
+
+/// Formats `<tag> SEARCH <criteria>\r\n`, rejecting CRLF/CTL injection.
+pub fun FormatSearchCmd(tag: String, criteria: String) -> String ! ImapError {
+	try ValidateTag(tag)
+	try ValidateSearchCriteria(criteria)
+	.Ok(tag + " SEARCH " + criteria.Trim() + "\r\n")
+}
+
+/// Formats `<tag> FETCH <seq> (UID RFC822.SIZE ENVELOPE)\r\n`.
+pub fun FormatFetchSummaryCmd(tag: String, seq: I64) -> String ! ImapError {
+	try ValidateTag(tag)
+	if seq <= 0 {
+		return .Err(ImapError.New(.InvalidInput, "message sequence number must be > 0"))
+	}
+	.Ok(tag + " FETCH " + seq.ToString() + " (UID RFC822.SIZE ENVELOPE)\r\n")
+}
+
+/// Formats `<tag> STORE <seq> <mode> (<flags>)\r\n`.
+pub fun FormatStoreCmd(tag: String, seq: I64, mode: String, flags: String) -> String ! ImapError {
+	try ValidateTag(tag)
+	if seq <= 0 {
+		return .Err(ImapError.New(.InvalidInput, "message sequence number must be > 0"))
+	}
+	try ValidateCleanText("store mode", mode, false)
+	try ValidateCleanText("flags", flags, true)
+	let m = mode.Trim()
+	let mUpper = m.ToAsciiUpper()
+	if mUpper != "+FLAGS" && mUpper != "-FLAGS" && mUpper != "FLAGS" && mUpper != "+FLAGS.SILENT" && mUpper != "-FLAGS.SILENT" && mUpper != "FLAGS.SILENT" {
+		return .Err(ImapError.New(.InvalidInput, "invalid STORE mode: " + m))
+	}
+	.Ok(tag + " STORE " + seq.ToString() + " " + mUpper + " (" + flags.Trim() + ")\r\n")
+}
+
+/// Formats `<tag> EXPUNGE\r\n`.
+pub fun FormatExpungeCmd(tag: String) -> String ! ImapError {
+	try ValidateTag(tag)
+	.Ok(tag + " EXPUNGE\r\n")
+}
+
+/// Formats `<tag> STARTTLS\r\n`.
+pub fun FormatStartTlsCmd(tag: String) -> String ! ImapError {
+	try ValidateTag(tag)
+	.Ok(tag + " STARTTLS\r\n")
+}
+
+/// Formats `<tag> LOGOUT\r\n`.
+pub fun FormatLogoutCmd(tag: String) -> String ! ImapError {
+	try ValidateTag(tag)
+	.Ok(tag + " LOGOUT\r\n")
+}
+
+/// Classifies a single IMAP response line, enforcing `limits.maxLineBytes` and pre-alloc
+/// literal length checks (`{N}` -> `.LimitExceeded`). Accepts trailing `\r\n` or `\n`.
+pub fun ParseResponseLine(line: String, limits: ImapLimits) -> ImapResponse ! ImapError {
+	try limits.Validate()
+	var bs = line.Bytes()
+	var end = bs.Len()
+	if end > 0 && bs[end - 1] == 10u8 {
+		end -= 1
+		if end > 0 && bs[end - 1] == 13u8 {
+			end -= 1
+		}
+	}
+	if end > limits.maxLineBytes {
+		return .Err(ImapError.New(.LimitExceeded, "IMAP response line length " + end.ToString() + " exceeds limit " + limits.maxLineBytes.ToString()))
+	}
+	bs = bs[0..end]
+	var i: I64 = 0
+	for i < bs.Len() {
+		let c = bs[i]
+		if c == 13u8 || c == 10u8 || c == 0u8 {
+			return .Err(ImapError.New(.Protocol, "embedded CR/LF/NUL inside IMAP response line"))
+		}
+		i += 1
+	}
+	if bs.Len() == 0 {
+		return .Err(ImapError.New(.Protocol, "empty IMAP response line"))
+	}
+	// Pre-allocation literal length check (e.g. `{999999999}` rejected immediately).
+	_ = try ParseTrailingLiteralSize(bs, limits)
+
+	if bs[0] == 43u8 { // '+' continuation
+		if bs.Len() == 1 { return .Ok(.Continuation("")) }
+		if bs[1] == 32u8 {
+			return .Ok(.Continuation(String.FromBytes(bs[2..bs.Len()])))
+		}
+		return .Err(ImapError.New(.Protocol, "malformed IMAP continuation line"))
+	}
+	if bs[0] == 42u8 { // '*' untagged
+		if bs.Len() == 1 || bs[1] != 32u8 {
+			return .Err(ImapError.New(.Protocol, "malformed IMAP untagged line"))
+		}
+		return .Ok(.Untagged(String.FromBytes(bs[2..bs.Len()])))
+	}
+
+	// Tagged response: `<tag> OK|NO|BAD [text]`
+	var sp1: I64 = -1
+	i = 0
+	for i < bs.Len() {
+		if bs[i] == 32u8 {
+			sp1 = i
+			break
+		}
+		i += 1
+	}
+	if sp1 <= 0 {
+		return .Err(ImapError.New(.Protocol, "missing status token in IMAP tagged response"))
+	}
+	let tagSlice = bs[0..sp1]
+	let tag = String.FromBytes(tagSlice)
+	try ValidateTag(tag)
+	let afterTag = bs[sp1 + 1..bs.Len()]
+	var sp2: I64 = -1
+	i = 0
+	for i < afterTag.Len() {
+		if afterTag[i] == 32u8 {
+			sp2 = i
+			break
+		}
+		i += 1
+	}
+	let statusSlice = if sp2 < 0 { afterTag } else { afterTag[0..sp2] }
+	let textSlice = if sp2 < 0 { afterTag[afterTag.Len()..afterTag.Len()] } else { afterTag[sp2 + 1..afterTag.Len()] }
+	let text = String.FromBytes(textSlice)
+	if SliceEqAsciiFold(statusSlice, b"ok") { return .Ok(.TaggedOk(tag, text)) }
+	if SliceEqAsciiFold(statusSlice, b"no") { return .Ok(.TaggedNo(tag, text)) }
+	if SliceEqAsciiFold(statusSlice, b"bad") { return .Ok(.TaggedBad(tag, text)) }
+	.Err(ImapError.New(.Protocol, "unknown IMAP tagged status: " + String.FromBytes(statusSlice)))
+}
+
+/// Extracts `MailboxStatus` from the untagged lines collected during `SELECT`.
+pub fun ParseMailboxStatus(name: String, untaggedLines: List[String]) -> MailboxStatus {
+	var st = MailboxStatus{ name: name }
+	for line in untaggedLines {
+		let bs = TrimAsciiSlice(line.Bytes())
+		// Check `<num> EXISTS` or `<num> RECENT`
+		var sp: I64 = -1
+		var i: I64 = 0
+		for i < bs.Len() {
+			if bs[i] == 32u8 {
+				sp = i
+				break
+			}
+			i += 1
+		}
+		if sp > 0 {
+			let first = bs[0..sp]
+			let rest = TrimAsciiSlice(bs[sp + 1..bs.Len()])
+			if SliceEqAsciiFold(rest, b"exists") {
+				if let .Some(v) = ParseI64Digits(first) {
+					st.exists = v
+				}
+			} else if SliceEqAsciiFold(rest, b"recent") {
+				if let .Some(v) = ParseI64Digits(first) {
+					st.recent = v
+				}
+			}
+		}
+		// Check `OK [UIDVALIDITY <u64>] ...`
+		if let .Some(v) = ExtractUidValidity(bs) {
+			st.uidValidity = v
+		}
+	}
+	st
+}
+
+fun ExtractUidValidity(bs: Slice[U8]) -> ?U64 {
+	let needle = b"uidvalidity "
+	if bs.Len() < needle.Len() + 1 { return .None }
+	var i: I64 = 0
+	let limit = bs.Len() - needle.Len()
+	for i <= limit {
+		if SliceEqAsciiFold(bs[i..i + needle.Len()], needle) {
+			var j = i + needle.Len()
+			let start = j
+			for j < bs.Len() && bs[j] >= 48u8 && bs[j] <= 57u8 {
+				j += 1
+			}
+			if j > start { return ParseU64Digits(bs[start..j]) }
+			return .None
+		}
+		i += 1
+	}
+	.None
+}
+
+/// Parses an untagged `LIST (<flags>) "<delim>" <mailbox>` payload into the mailbox name.
+pub fun ParseListResponseLine(untaggedPayload: String, limits: ImapLimits) -> ?String ! ImapError {
+	let bs = TrimAsciiSlice(untaggedPayload.Bytes())
+	if bs.Len() < 5 || !SliceEqAsciiFold(bs[0..5], b"list ") { return .Ok(.None) }
+	let arena = try ParseSexprArena(bs[5..bs.Len()], limits)
+	let kids = arena.Children(arena.root)
+	if kids.Len() < 3 {
+		return .Err(ImapError.New(.Protocol, "malformed IMAP LIST response"))
+	}
+	.Ok(.Some(arena.NodeString(kids[kids.Len() - 1])))
+}
+
+/// Parses an untagged `SEARCH 1 2 5` payload into message sequence numbers.
+pub fun ParseSearchResponseLine(untaggedPayload: String) -> List[I64] ! ImapError {
+	let out: List[I64] = []
+	let bs = TrimAsciiSlice(untaggedPayload.Bytes())
+	if bs.Len() < 6 || !SliceEqAsciiFold(bs[0..6], b"search") { return .Ok(out) }
+	if bs.Len() == 6 { return .Ok(out) }
+	if bs[6] != 32u8 { return .Ok(out) }
+	var i: I64 = 7
+	for i < bs.Len() {
+		for i < bs.Len() && IsImapWs(bs[i]) {
+			i += 1
+		}
+		if i >= bs.Len() { break }
+		let start = i
+		for i < bs.Len() && !IsImapWs(bs[i]) {
+			i += 1
+		}
+		if out.Len() >= IMAP_MAX_ITEMS {
+			return .Err(ImapError.New(.LimitExceeded, "IMAP SEARCH result count exceeds limit"))
+		}
+		let v = match ParseI64Digits(bs[start..i]) {
+			.Some(n) => n
+			.None => return .Err(ImapError.New(.Protocol, "non-numeric sequence id in SEARCH response"))
+		}
+		out.Push(v)
+	}
+	.Ok(out)
+}
+
+/// Parses an untagged `<seq> EXPUNGE` payload into the expunged sequence number.
+pub fun ParseExpungeResponseLine(untaggedPayload: String) -> ?I64 {
+	let bs = TrimAsciiSlice(untaggedPayload.Bytes())
+	var sp: I64 = -1
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] == 32u8 {
+			sp = i
+			break
+		}
+		i += 1
+	}
+	if sp <= 0 { return .None }
+	let rest = TrimAsciiSlice(bs[sp + 1..bs.Len()])
+	if !SliceEqAsciiFold(rest, b"expunge") { return .None }
+	ParseI64Digits(bs[0..sp])
+}
+
+/// Sequence number and remaining attribute payload split from `<seq> FETCH ...`.
+pub struct FetchPayloadSplit {
+	pub seq: I64
+	pub body: Slice[U8]
+}
+
+/// Extracts the leading sequence number and remaining body if `untaggedPayload` is `<seq> FETCH ...`.
+pub fun SplitFetchPayload(untaggedPayload: String) -> ?FetchPayloadSplit {
+	let bs = TrimAsciiSlice(untaggedPayload.Bytes())
+	var sp: I64 = -1
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] == 32u8 {
+			sp = i
+			break
+		}
+		i += 1
+	}
+	if sp <= 0 { return .None }
+	let seq = match ParseI64Digits(bs[0..sp]) {
+		.Some(v) => v
+		.None => return .None
+	}
+	let rest = TrimAsciiSlice(bs[sp + 1..bs.Len()])
+	if rest.Len() < 5 || !SliceEqAsciiFold(rest[0..5], b"fetch") { return .None }
+	if rest.Len() > 5 && rest[5] != 32u8 && rest[5] != 40u8 { return .None }
+	let body = if rest.Len() > 5 { TrimAsciiSlice(rest[5..rest.Len()]) } else { rest[5..rest.Len()] }
+	.Some(FetchPayloadSplit{ seq: seq; body: body })
+}

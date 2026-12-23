@@ -1,0 +1,346 @@
+//! Layer 1 (RFC 3501 functional), Layer 2 (adversarial & limit boundary), and differential tests
+//! for the Sans-IO IMAP parser and command formatters.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun AssertImapErrKind(t: ^testing.Test, resKind: ImapErrorKind, expected: ImapErrorKind, label: String) {
+	t.Assert(resKind.EqKind(expected), label + ": expected " + expected.AsString() + ", got " + resKind.AsString())
+}
+
+@Test
+fun TestParseResponseLineAllVariants(t: ^testing.Test) {
+	let limits = ImapLimits.Default()
+
+	match ParseResponseLine("A1 OK [READ-WRITE] SELECT completed\r\n", limits) {
+		.Ok(r) => match r {
+			.TaggedOk(tag, text) => {
+				t.Equal(tag, "A1")
+				t.Equal(text, "[READ-WRITE] SELECT completed")
+			}
+			_ => t.Assert(false, "expected TaggedOk")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+
+	match ParseResponseLine("A2 no Authentication failed\n", limits) {
+		.Ok(r) => match r {
+			.TaggedNo(tag, text) => {
+				t.Equal(tag, "A2")
+				t.Equal(text, "Authentication failed")
+			}
+			_ => t.Assert(false, "expected TaggedNo")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+
+	match ParseResponseLine("A3 BAD Command unknown", limits) {
+		.Ok(r) => match r {
+			.TaggedBad(tag, text) => {
+				t.Equal(tag, "A3")
+				t.Equal(text, "Command unknown")
+			}
+			_ => t.Assert(false, "expected TaggedBad")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+
+	match ParseResponseLine("A4 OK", limits) {
+		.Ok(r) => match r {
+			.TaggedOk(tag, text) => {
+				t.Equal(tag, "A4")
+				t.Equal(text, "")
+			}
+			_ => t.Assert(false, "expected TaggedOk without text")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+
+	match ParseResponseLine("* 172 EXISTS\r\n", limits) {
+		.Ok(r) => match r {
+			.Untagged(rest) => t.Equal(rest, "172 EXISTS")
+			_ => t.Assert(false, "expected Untagged")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+
+	match ParseResponseLine("+ ready for additional command text\r\n", limits) {
+		.Ok(r) => match r {
+			.Continuation(rest) => t.Equal(rest, "ready for additional command text")
+			_ => t.Assert(false, "expected Continuation")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+
+	match ParseResponseLine("+\r\n", limits) {
+		.Ok(r) => match r {
+			.Continuation(rest) => t.Equal(rest, "")
+			_ => t.Assert(false, "expected empty Continuation")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+}
+
+@Test
+fun TestFormatCommandsAndEscaping(t: ^testing.Test) {
+	let sel = t.AssertOk(FormatSelectCmd("A001", "INBOX"))
+	t.Equal(sel, "A001 SELECT \"INBOX\"\r\n")
+
+	let selQuoted = t.AssertOk(FormatSelectCmd("A002", "Team \"Core\" \\Archive"))
+	t.Equal(selQuoted, "A002 SELECT \"Team \\\"Core\\\" \\\\Archive\"\r\n")
+
+	let login = t.AssertOk(FormatLoginCmd("A003", "alice@example.com", "p@\"ss\\word"))
+	t.Equal(login, "A003 LOGIN \"alice@example.com\" \"p@\\\"ss\\\\word\"\r\n")
+
+	let listCmd = t.AssertOk(FormatListCmd("A004", "", "*"))
+	t.Equal(listCmd, "A004 LIST \"\" \"*\"\r\n")
+
+	let searchCmd = t.AssertOk(FormatSearchCmd("A005", "  UNSEEN FROM \"bob\"  "))
+	t.Equal(searchCmd, "A005 SEARCH UNSEEN FROM \"bob\"\r\n")
+
+	let fetchCmd = t.AssertOk(FormatFetchSummaryCmd("A006", 42))
+	t.Equal(fetchCmd, "A006 FETCH 42 (UID RFC822.SIZE ENVELOPE)\r\n")
+
+	let storeCmd = t.AssertOk(FormatStoreCmd("A007", 42, "+flags.silent", "\\Seen \\Deleted"))
+	t.Equal(storeCmd, "A007 STORE 42 +FLAGS.SILENT (\\Seen \\Deleted)\r\n")
+
+	let expungeCmd = t.AssertOk(FormatExpungeCmd("A008"))
+	t.Equal(expungeCmd, "A008 EXPUNGE\r\n")
+
+	let startTlsCmd = t.AssertOk(FormatStartTlsCmd("A009"))
+	t.Equal(startTlsCmd, "A009 STARTTLS\r\n")
+
+	let logoutCmd = t.AssertOk(FormatLogoutCmd("A010"))
+	t.Equal(logoutCmd, "A010 LOGOUT\r\n")
+}
+
+@Test
+fun TestParseMailboxStatusListSearchExpunge(t: ^testing.Test) {
+	let limits = ImapLimits.Default()
+	let selectLines: List[String] = ["172 EXISTS", "1 RECENT", "FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)", "OK [UIDVALIDITY 3857529045] UIDs valid", "OK [UIDNEXT 4392] Predicted next UID"]
+	let st = ParseMailboxStatus("INBOX", selectLines)
+	t.Equal(st.name, "INBOX")
+	t.Equal(st.exists, 172)
+	t.Equal(st.recent, 1)
+	t.Equal(st.uidValidity, 3857529045u64)
+
+	let list1 = t.AssertOk(ParseListResponseLine("LIST (\\HasNoChildren) \"/\" \"Sent Messages\"", limits))
+	match list1 {
+		.Some(name) => t.Equal(name, "Sent Messages")
+		.None => t.Assert(false, "expected mailbox name")
+	}
+	let list2 = t.AssertOk(ParseListResponseLine("LIST (\\Noselect) \"/\" INBOX", limits))
+	match list2 {
+		.Some(name) => t.Equal(name, "INBOX")
+		.None => t.Assert(false, "expected unquoted mailbox name")
+	}
+
+	let ids = t.AssertOk(ParseSearchResponseLine("SEARCH 2 84 882"))
+	t.Equal(ids.Len(), 3)
+	t.Equal(ids[0], 2)
+	t.Equal(ids[1], 84)
+	t.Equal(ids[2], 882)
+
+	let emptyIds = t.AssertOk(ParseSearchResponseLine("SEARCH"))
+	t.Equal(emptyIds.Len(), 0)
+
+	match ParseExpungeResponseLine("3 EXPUNGE") {
+		.Some(seq) => t.Equal(seq, 3)
+		.None => t.Assert(false, "expected expunge seq")
+	}
+}
+
+@Test
+fun TestParseFetchEnvelopeAndLiteralBody(t: ^testing.Test) {
+	let limits = ImapLimits.Default()
+	// Standard RFC 3501 ENVELOPE response
+	let envLine = "12 FETCH (UID 9001 RFC822.SIZE 4280 ENVELOPE (\"Mon, 7 Feb 1994 21:52:25 -0800 (PST)\" \"Hello \\\"IMAP\\\"\" ((\"Alice Smith\" NIL \"alice\" \"example.com\")) ((\"Alice Smith\" NIL \"alice\" \"example.com\")) ((\"Alice Smith\" NIL \"alice\" \"example.com\")) ((NIL NIL \"bob\" \"example.org\")) NIL NIL NIL \"<msg-1@example.com>\"))"
+	match SplitFetchPayload(envLine) {
+		.Some(pair) => {
+			t.Equal(pair.seq, 12)
+			let summary = t.AssertOk(ParseFetchSummaryFromBytes(pair.seq, pair.body, limits))
+			t.Equal(summary.seq, 12)
+			t.Equal(summary.uid, 9001u64)
+			t.Equal(summary.size, 4280)
+			t.Equal(summary.subject, "Hello \"IMAP\"")
+			t.Equal(summary.from, "Alice Smith <alice@example.com>")
+		}
+		.None => t.Assert(false, "expected FETCH split")
+	}
+
+	// Literal BODY[HEADER.FIELDS (SUBJECT FROM)] response
+	let hdr = "Subject: Pure Lin Literal\r\nFrom: Bob <bob@example.org>\r\n\r\n"
+	let raw = "7 FETCH (UID 42 RFC822.SIZE 1024 BODY[HEADER.FIELDS (SUBJECT FROM)] {" + hdr.Len().ToString() + "}\r\n" + hdr + ")"
+	match SplitFetchPayload(raw) {
+		.Some(pair) => {
+			let summary = t.AssertOk(ParseFetchSummaryFromBytes(pair.seq, pair.body, limits))
+			t.Equal(summary.seq, 7)
+			t.Equal(summary.uid, 42u64)
+			t.Equal(summary.size, 1024)
+			t.Equal(summary.subject, "Pure Lin Literal")
+			t.Equal(summary.from, "Bob <bob@example.org>")
+		}
+		.None => t.Assert(false, "expected literal FETCH split")
+	}
+}
+
+@Test
+fun TestAdversarialCrlfAndControlInjection(t: ^testing.Test) {
+	let badInputs: List[String] = ["INBOX\r\nA99 LOGOUT", "INBOX\nEVIL", "INBOX\rEVIL", "INBOX\0NULL"]
+	for bad in badInputs {
+		match FormatSelectCmd("A1", bad) {
+			.Ok(_) => t.Assert(false, "mailbox injection must fail")
+			.Err(e) => AssertImapErrKind(t, e.kind, .InvalidInput, "mailbox")
+		}
+		match FormatLoginCmd("A1", bad, "secret") {
+			.Ok(_) => t.Assert(false, "user injection must fail")
+			.Err(e) => AssertImapErrKind(t, e.kind, .InvalidInput, "user")
+		}
+		match FormatLoginCmd("A1", "alice", bad) {
+			.Ok(_) => t.Assert(false, "pass injection must fail")
+			.Err(e) => AssertImapErrKind(t, e.kind, .InvalidInput, "pass")
+		}
+		match FormatSearchCmd("A1", bad) {
+			.Ok(_) => t.Assert(false, "search injection must fail")
+			.Err(e) => AssertImapErrKind(t, e.kind, .InvalidInput, "search")
+		}
+		match FormatStoreCmd("A1", 1, "+FLAGS", bad) {
+			.Ok(_) => t.Assert(false, "flags injection must fail")
+			.Err(e) => AssertImapErrKind(t, e.kind, .InvalidInput, "flags")
+		}
+	}
+
+	// Bad tags
+	let badTags: List[String] = ["", "A 1", "A+1", "A*1", "A\"1", "A{1", "A\r\n"]
+	for bt in badTags {
+		match FormatSelectCmd(bt, "INBOX") {
+			.Ok(_) => t.Assert(false, "bad tag must fail")
+			.Err(e) => AssertImapErrKind(t, e.kind, .InvalidInput, "tag")
+		}
+	}
+	// Bad STORE mode & non-positive seq
+	match FormatStoreCmd("A1", 1, "DROP", "\\Seen") {
+		.Ok(_) => t.Assert(false, "bad store mode must fail")
+		.Err(e) => AssertImapErrKind(t, e.kind, .InvalidInput, "mode")
+	}
+	match FormatFetchSummaryCmd("A1", 0) {
+		.Ok(_) => t.Assert(false, "zero seq must fail")
+		.Err(e) => AssertImapErrKind(t, e.kind, .InvalidInput, "seq")
+	}
+}
+
+@Test
+fun TestAdversarialLiteralAndLineLimits(t: ^testing.Test) {
+	let limits = ImapLimits{ maxLineBytes: 64; maxLiteralBytes: 1024; timeoutMs: 1000 }
+
+	// Pre-allocation huge literal rejection ({999999999})
+	match ParseResponseLine("* 1 FETCH (BODY[] {999999999}", ImapLimits.Default()) {
+		.Ok(_) => t.Assert(false, "huge literal must be rejected")
+		.Err(e) => AssertImapErrKind(t, e.kind, .LimitExceeded, "999999999 literal")
+	}
+	// Overflow literal digits
+	match ParseResponseLine("* 1 FETCH (BODY[] {99999999999999999999999}", ImapLimits.Default()) {
+		.Ok(_) => t.Assert(false, "overflow literal must be rejected")
+		.Err(e) => AssertImapErrKind(t, e.kind, .LimitExceeded, "overflow literal")
+	}
+	// Dual-side literal boundary: limit passes, limit + 1 fails
+	match ParseTrailingLiteralSize(b"BODY[] {1024}", limits) {
+		.Ok(opt) => match opt {
+			.Some(sz) => t.Equal(sz, 1024)
+			.None => t.Assert(false, "expected 1024")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+	match ParseTrailingLiteralSize(b"BODY[] {1025}", limits) {
+		.Ok(_) => t.Assert(false, "limit + 1 literal must fail")
+		.Err(e) => AssertImapErrKind(t, e.kind, .LimitExceeded, "literal limit+1")
+	}
+
+	// Dual-side line boundary: 64 passes, 65 fails
+	let pad = "012345678901234567890123456789012345678901234567890123456"
+	let exact64 = "A1 OK " + pad + "X"
+	t.Equal(exact64.Len(), 64)
+	_ = t.AssertOk(ParseResponseLine(exact64, limits))
+	match ParseResponseLine(exact64 + "Y", limits) {
+		.Ok(_) => t.Assert(false, "line limit + 1 must fail")
+		.Err(e) => AssertImapErrKind(t, e.kind, .LimitExceeded, "line limit+1")
+	}
+
+	// Embedded CRLF smuggling
+	match ParseResponseLine("A1 OK good\r\n* 1 EXISTS", ImapLimits.Default()) {
+		.Ok(_) => t.Assert(false, "embedded CRLF must fail")
+		.Err(e) => AssertImapErrKind(t, e.kind, .Protocol, "embedded CRLF")
+	}
+}
+
+@Test
+fun TestAdversarialArenaNestingAndTruncation(t: ^testing.Test) {
+	let limits = ImapLimits.Default()
+	// Exact IMAP_MAX_DEPTH passes, IMAP_MAX_DEPTH + 1 fails
+	let sbOk = StringBuilder.New()
+	var i: I64 = 0
+	for i < IMAP_MAX_DEPTH {
+		sbOk.Append("(")
+		i += 1
+	}
+	i = 0
+	for i < IMAP_MAX_DEPTH {
+		sbOk.Append(")")
+		i += 1
+	}
+	let okArena = t.AssertOk(ParseSexprArena(sbOk.Build().Bytes(), limits))
+	t.Assert(okArena.Len() > IMAP_MAX_DEPTH)
+
+	let tooDeep = "(" + sbOk.Build() + ")"
+	match ParseSexprArena(tooDeep.Bytes(), limits) {
+		.Ok(_) => t.Assert(false, "depth limit + 1 must fail")
+		.Err(e) => AssertImapErrKind(t, e.kind, .LimitExceeded, "depth limit+1")
+	}
+
+	// Unclosed paren / unterminated quote / truncated literal / huge literal inside s-expr
+	match ParseSexprArena(b"((UID 1)", limits) {
+		.Ok(_) => t.Assert(false, "unclosed paren must fail")
+		.Err(e) => AssertImapErrKind(t, e.kind, .Protocol, "unclosed paren")
+	}
+	match ParseSexprArena(b"(UID \"unterminated)", limits) {
+		.Ok(_) => t.Assert(false, "unterminated quote must fail")
+		.Err(e) => AssertImapErrKind(t, e.kind, .Protocol, "unterminated quote")
+	}
+	match ParseSexprArena(b"(BODY[] {50}\r\nshort)", limits) {
+		.Ok(_) => t.Assert(false, "truncated literal must fail")
+		.Err(e) => AssertImapErrKind(t, e.kind, .Protocol, "truncated literal")
+	}
+	match ParseSexprArena(b"(BODY[] {999999999}\r\nx)", limits) {
+		.Ok(_) => t.Assert(false, "huge literal in sexpr must fail")
+		.Err(e) => AssertImapErrKind(t, e.kind, .LimitExceeded, "huge literal sexpr")
+	}
+}
+
+@Test
+fun TestDifferentialEnvelopeAndStress1000(t: ^testing.Test) {
+	let limits = ImapLimits.Default()
+	var i: I64 = 0
+	var checksum: I64 = 0
+	for i < 1000 {
+		let subj = "Msg " + i.ToString() + " status=ok"
+		let user = "user" + (i % 97).ToString()
+		let raw = (i + 1).ToString() + " FETCH (UID " + (10000 + i).ToString() + " RFC822.SIZE " + (512 + i).ToString() + " ENVELOPE (\"date\" \"" + subj + "\" ((NIL NIL \"" + user + "\" \"example.com\")) NIL NIL NIL NIL NIL NIL \"<id>\"))"
+		match SplitFetchPayload(raw) {
+			.Some(pair) => {
+				let s = t.AssertOk(ParseFetchSummaryFromBytes(pair.seq, pair.body, limits))
+				// Compare against naive exact expectations
+				t.Equal(s.seq, i + 1)
+				t.Equal(s.uid, (10000 + i) as U64)
+				t.Equal(s.size, 512 + i)
+				t.Equal(s.subject, subj)
+				t.Equal(s.from, user + "@example.com")
+				checksum += s.size
+			}
+			.None => t.Assert(false, "split failed at " + i.ToString())
+		}
+		i += 1
+	}
+	// Sum of (512 + i) for i = 0..999 = 1000*512 + 999*1000/2 = 512000 + 499500 = 1011500
+	t.Equal(checksum, 1011500)
+}

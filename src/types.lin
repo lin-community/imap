@@ -1,0 +1,128 @@
+//! Core IMAP data types and Flat Arena AST representation (C11/P2).
+
+/// Summary status returned by `SELECT` (RFC 3501 §6.3.1).
+pub struct MailboxStatus {
+	pub name: String
+	pub exists: I64 = 0
+	pub recent: I64 = 0
+	pub uidValidity: U64 = 0u64
+}
+
+/// Compact summary for a single fetched IMAP message.
+pub struct ImapMessageSummary {
+	pub seq: I64
+	pub uid: U64 = 0u64
+	pub subject: String = ""
+	pub from: String = ""
+	pub size: I64 = 0
+}
+
+/// Classified single IMAP server response line (RFC 3501 §7).
+pub enum ImapResponse {
+	TaggedOk(String, String)
+	TaggedNo(String, String)
+	TaggedBad(String, String)
+	Untagged(String)
+	Continuation(String)
+}
+
+/// Node category stored inside the Flat Arena IMAP s-expression pool.
+pub enum ImapNodeKind {
+	List
+	Atom
+	Quoted
+	Literal
+	Nil
+}
+
+/// Single flat node in `ImapArena`, linked strictly by `I32` indices (no recursive enums).
+pub struct ImapArenaNode {
+	pub kind: ImapNodeKind
+	pub start: I64
+	pub end: I64
+	pub firstChild: I32 = -1
+	pub nextSibling: I32 = -1
+	pub childCount: I32 = 0
+}
+
+/// Flat Arena holding parsed IMAP response tokens and nested list structure.
+pub struct ImapArena {
+	pub nodes: List[ImapArenaNode]
+	pub root: I32 = -1
+	pub source: List[U8]
+}
+
+def ImapArena {
+	/// Returns the number of nodes currently stored in the arena.
+	pub fun Len(self) -> I64 {
+		self.nodes.Len()
+	}
+
+	/// Returns the zero-copy byte slice backing node `idx`.
+	pub fun NodeBytes(self, idx: I32) -> Slice[U8] {
+		let n = self.nodes[idx as I64]
+		self.source.AsSlice()[n.start..n.end]
+	}
+
+	/// Returns the node text decoded as UTF-8 `String` (unescaping quoted strings).
+	pub fun NodeString(self, idx: I32) -> String {
+		let n = self.nodes[idx as I64]
+		match n.kind {
+			.Nil => ""
+			.Quoted => UnescapeQuotedBytes(self.source.AsSlice()[n.start..n.end])
+			_ => String.FromBytes(self.source.AsSlice()[n.start..n.end])
+		}
+	}
+
+	/// Returns the `index`-th direct child of list node `parent`, or `-1` if out of range.
+	pub fun ChildAt(self, parent: I32, index: I64) -> I32 {
+		if parent < 0 || index < 0 { return -1 }
+		var cur = self.nodes[parent as I64].firstChild
+		var i: I64 = 0
+		for cur >= 0 {
+			if i == index { return cur }
+			cur = self.nodes[cur as I64].nextSibling
+			i += 1
+		}
+		-1
+	}
+
+	/// Collects all direct child indices of list node `parent`.
+	pub fun Children(self, parent: I32) -> List[I32] {
+		let out: List[I32] = []
+		if parent < 0 { return out }
+		var cur = self.nodes[parent as I64].firstChild
+		for cur >= 0 {
+			out.Push(cur)
+			cur = self.nodes[cur as I64].nextSibling
+		}
+		out
+	}
+}
+
+/// Decodes backslash-escaped `\"` and `\\` inside an already-unquoted IMAP string slice.
+fun UnescapeQuotedBytes(src: Slice[U8]) -> String {
+	var hasEscape = false
+	var i: I64 = 0
+	for i < src.Len() {
+		if src[i] == 92u8 {
+			hasEscape = true
+			break
+		}
+		i += 1
+	}
+	if !hasEscape { return String.FromBytes(src) }
+	let out = List[U8].WithCapacity(src.Len())
+	i = 0
+	for i < src.Len() {
+		let b = src[i]
+		if b == 92u8 && i + 1 < src.Len() {
+			out.Push(src[i + 1])
+			i += 2
+		} else {
+			out.Push(b)
+			i += 1
+		}
+	}
+	String.FromBytes(out.AsSlice())
+}
