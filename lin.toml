@@ -1,7 +1,7 @@
 [package]
 name = "imap"
-version = "0.1.0"
-lin = ">=0.20.0"
+version = "0.1.1"
+lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin IMAP4rev1/rev2 client (RFC 3501/9051) with Sans-IO Flat Arena response/literal parser and verified TLS 1.3 IMAPS/STARTTLS transport over tls."
 description_zh = "纯 Lin 实现的 IMAP4rev1/rev2 客户端（RFC 3501/9051）：Sans-IO 扁平 Arena 响应与字面量解析器，以及基于 tls 的已校验 TLS 1.3 IMAPS/STARTTLS 传输层。"
