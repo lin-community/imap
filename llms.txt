@@ -1,0 +1,95 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+Flat Arena Sans-IO IMAP s-expression, literal, and FETCH/ENVELOPE parser (P1/P2/P3).
+- `pub fun SliceEqAsciiFold(a: Slice[U8], b: Slice[U8]) -> Bool` — Case-insensitive ASCII comparison between a byte slice and a lowercase/mixed ASCII literal.
+- `pub fun TrimAsciiSlice(s: Slice[U8]) -> Slice[U8]` — Trims leading and trailing ASCII whitespace (` `, `\t`, `\r`, `\n`).
+- `pub fun ParseU64Digits(s: Slice[U8]) -> Option[U64]` — Parses an unsigned decimal integer strictly from ASCII digits with overflow guard.
+- `pub fun ParseI64Digits(s: Slice[U8]) -> Option[I64]` — Parses a non-negative `I64` strictly from ASCII digits with overflow guard.
+- `pub fun ParseTrailingLiteralSize(line: Slice[U8], limits: ImapLimits) -> Result[Option[I64],ImapError]` — Parses a trailing IMAP literal length marker `{N}` or `{N+}` without allocating payload storage.
+- `pub fun ParseSexprArena(input: Slice[U8], limits: ImapLimits) -> Result[ImapArena,ImapError]` — Parses an IMAP s-expression byte sequence into a Flat Arena (`ImapArena`).
+- `pub fun ParseFetchSummaryFromBytes(seq: I64, payload: Slice[U8], limits: ImapLimits) -> Result[ImapMessageSummary,ImapError]` — Parses an untagged `FETCH` payload (with optional pre-assembled literal bytes) into `ImapMessageSummary`.
+- `pub struct ImapClient { /* private fields */ }` — Verified-TLS IMAP client implementing RFC 3501/9051 core mailbox commands.
+- `pub fun ImapClient.ConnectTls(host: String, port: I64, limits: ImapLimits) -> Result[ImapClient,ImapError]` — Connects to an implicit IMAPS server (e.g. port 993) with strict system CA verification.
+- `pub fun ImapClient.ConnectTlsWithConfig(host: String, port: I64, limits: ImapLimits, serverName: String, rootCaPem: String) -> Result[ImapClient,ImapError]` — Connects to an implicit IMAPS server with explicit SNI `serverName` and optional custom `rootCaPem`.
+- `pub fun ImapClient.ConnectStartTls(host: String, port: I64, limits: ImapLimits) -> Result[ImapClient,ImapError]` — Connects over TCP and immediately upgrades via `STARTTLS` with strict system CA verification.
+- `pub fun ImapClient.ConnectStartTlsWithConfig(host: String, port: I64, limits: ImapLimits, serverName: String, rootCaPem: String) -> Result[ImapClient,ImapError]` — Connects over TCP, performs `STARTTLS`, and verifies TLS 1.3 against `serverName` and optional `rootCaPem`.
+- `pub fun ImapClient.IsTls(self) -> Bool` — Returns `true` when the active session is encrypted with TLS 1.3.
+- `pub fun ImapClient.Login(var self, user: String, pass: String) -> Result[Unit,ImapError]` — Authenticates using `LOGIN`, rejecting CRLF/CTL injection before writing to the wire.
+- `pub fun ImapClient.List(var self, reference: String, pattern: String) -> Result[List[String],ImapError]` — Lists mailbox names matching `reference` and `pattern`.
+- `pub fun ImapClient.Select(var self, mailbox: String) -> Result[MailboxStatus,ImapError]` — Selects a mailbox and returns its `MailboxStatus`.
+- `pub fun ImapClient.Search(var self, criteria: String) -> Result[List[I64],ImapError]` — Searches the selected mailbox with RFC 3501 `criteria`, returning matching sequence numbers.
+- `pub fun ImapClient.FetchSummary(var self, seq: I64) -> Result[ImapMessageSummary,ImapError]` — Fetches `UID`, `RFC822.SIZE`, and `ENVELOPE` summary for message sequence number `seq`.
+- `pub fun ImapClient.Store(var self, seq: I64, mode: String, flags: String) -> Result[Unit,ImapError]` — Updates message flags (`+FLAGS`, `-FLAGS`, `FLAGS`, or `.SILENT` variants).
+- `pub fun ImapClient.Expunge(var self) -> Result[List[I64],ImapError]` — Permanently removes messages marked `\Deleted`, returning expunged sequence numbers.
+- `pub fun ImapClient.Logout(var self) -> Result[Unit,ImapError]` — Sends `LOGOUT` and closes the underlying connection.
+- `pub fun ImapClient.Close(var self)` — Closes the underlying transport immediately without sending `LOGOUT` (idempotent).
+- `pub enum ImapErrorKind { InvalidInput Auth NotFound Protocol LimitExceeded Timeout Tls Io }` — Categories of errors returned by the pure-Lin IMAP parser and client.
+- `pub struct ImapError { pub kind: ImapErrorKind pub message: String }` — Structured IMAP error carrying a stable category and human-readable message.
+- `pub fun ImapErrorKind.AsString(self) -> String` — Returns a stable lowercase label for this error kind.
+- `pub fun ImapErrorKind.EqKind(self, other: ImapErrorKind) -> Bool` — Returns `true` if `self` and `other` represent the same error kind.
+- `pub fun ImapError.New(kind: ImapErrorKind, message: String) -> ImapError` — Constructs a new structured IMAP error.
+- `pub fun ImapError.ToString(self) -> String`
+- `pub struct ImapLimits { pub maxLineBytes: I64 pub maxLiteralBytes: I64 pub timeoutMs: I64 }` — Pre-allocation resource and timeout limits enforced by the parser and client.
+- `pub const IMAP_MAX_DEPTH: I64` — Maximum nesting depth permitted by the Flat Arena IMAP list parser.
+- `pub const IMAP_MAX_ARENA_NODES: I64` — Maximum number of Flat Arena nodes allocated while parsing a single response.
+- `pub const IMAP_MAX_ITEMS: I64` — Maximum number of mailbox or message entries accepted in a single command response.
+- `pub fun ImapLimits.Default() -> ImapLimits` — Returns default IMAP safety limits (64 KiB line, 16 MiB literal, 15s timeout).
+- `pub fun ImapLimits.Validate(self) -> Result[Unit,ImapError]` — Validates that configured limits are positive and non-negative as required.
+- `pub fun ValidateTag(tag: String) -> Result[Unit,ImapError]` — Validates an IMAP command tag per RFC 3501 (`tag = 1*<any ASTRING-CHAR except "+">`).
+- `pub fun ValidateCleanText(field: String, val: String, allowEmpty: Bool) -> Result[Unit,ImapError]` — Rejects CR/LF/NUL/CTL injection in IMAP string inputs (user, pass, mailbox, reference, pattern).
+- `pub fun ValidateSearchCriteria(criteria: String) -> Result[Unit,ImapError]` — Rejects CR/LF/NUL/CTL injection in SEARCH criteria.
+- `pub fun QuoteImapString(val: String) -> String` — Escapes `\` and `"` and wraps `val` in double quotes for IMAP quoted-string encoding.
+- `pub fun FormatSelectCmd(tag: String, mailbox: String) -> Result[String,ImapError]` — Formats `<tag> SELECT "<mailbox>"\r\n`, rejecting invalid tags and CRLF/CTL injection.
+- `pub fun FormatLoginCmd(tag: String, user: String, pass: String) -> Result[String,ImapError]` — Formats `<tag> LOGIN "<user>" "<pass>"\r\n`, rejecting CRLF/CTL injection.
+- `pub fun FormatListCmd(tag: String, reference: String, pattern: String) -> Result[String,ImapError]` — Formats `<tag> LIST "<reference>" "<pattern>"\r\n`.
+- `pub fun FormatSearchCmd(tag: String, criteria: String) -> Result[String,ImapError]` — Formats `<tag> SEARCH <criteria>\r\n`, rejecting CRLF/CTL injection.
+- `pub fun FormatFetchSummaryCmd(tag: String, seq: I64) -> Result[String,ImapError]` — Formats `<tag> FETCH <seq> (UID RFC822.SIZE ENVELOPE)\r\n`.
+- `pub fun FormatStoreCmd(tag: String, seq: I64, mode: String, flags: String) -> Result[String,ImapError]` — Formats `<tag> STORE <seq> <mode> (<flags>)\r\n`.
+- `pub fun FormatExpungeCmd(tag: String) -> Result[String,ImapError]` — Formats `<tag> EXPUNGE\r\n`.
+- `pub fun FormatStartTlsCmd(tag: String) -> Result[String,ImapError]` — Formats `<tag> STARTTLS\r\n`.
+- `pub fun FormatLogoutCmd(tag: String) -> Result[String,ImapError]` — Formats `<tag> LOGOUT\r\n`.
+- `pub fun ParseResponseLine(line: String, limits: ImapLimits) -> Result[ImapResponse,ImapError]` — Classifies a single IMAP response line, enforcing `limits.maxLineBytes` and pre-alloc
+- `pub fun ParseMailboxStatus(name: String, untaggedLines: List[String]) -> MailboxStatus` — Extracts `MailboxStatus` from the untagged lines collected during `SELECT`.
+- `pub fun ParseListResponseLine(untaggedPayload: String, limits: ImapLimits) -> Result[Option[String],ImapError]` — Parses an untagged `LIST (<flags>) "<delim>" <mailbox>` payload into the mailbox name.
+- `pub fun ParseSearchResponseLine(untaggedPayload: String) -> Result[List[I64],ImapError]` — Parses an untagged `SEARCH 1 2 5` payload into message sequence numbers.
+- `pub fun ParseExpungeResponseLine(untaggedPayload: String) -> Option[I64]` — Parses an untagged `<seq> EXPUNGE` payload into the expunged sequence number.
+- `pub struct FetchPayloadSplit { pub seq: I64 pub body: Slice[U8] }` — Sequence number and remaining attribute payload split from `<seq> FETCH ...`.
+- `pub fun SplitFetchPayload(untaggedPayload: String) -> Option[FetchPayloadSplit]` — Extracts the leading sequence number and remaining body if `untaggedPayload` is `<seq> FETCH ...`.
+- `pub enum ImapTransport { Plain(net.TcpStream) Tls(tls.TlsStream) }` — Active IMAP wire transport: plaintext TCP (pre-STARTTLS) or verified TLS 1.3.
+- `pub fun ImapTransport.IsTls(self) -> Bool` — Returns `true` when the transport is encrypted with TLS 1.3.
+- `pub fun ImapTransport.UpgradeTls(var self, verifyName: String, rootCaPem: String, limits: ImapLimits) -> Result[Unit,ImapError]` — Upgrades a plaintext TCP transport to verified TLS 1.3 in place.
+- `pub fun ImapTransport.ReadInto(var self, buf: List[U8], max: I64) -> Result[I64,ImapError]` — Appends up to `max` bytes from the wire into `buf`. Returns `0` on clean EOF.
+- `pub fun ImapTransport.WriteBytes(var self, data: Slice[U8]) -> Result[Unit,ImapError]` — Writes all bytes of `data` to the transport.
+- `pub fun ImapTransport.Close(var self)` — Closes the underlying TCP or TLS stream (idempotent).
+- `pub struct ImapWireReader { pub transport: ImapTransport /* private fields */ }` — Buffered IMAP wire reader enforcing line and literal budgets before allocation.
+- `pub fun ImapWireReader.New(transport: ImapTransport) -> ImapWireReader` — Wraps `transport` in a bounded buffered reader.
+- `pub fun ImapWireReader.ReadLine(var self, limits: ImapLimits) -> Result[List[U8],ImapError]` — Reads a single CRLF/LF-terminated line without trailing line endings.
+- `pub fun ImapWireReader.ReadExact(var self, n: I64, limits: ImapLimits) -> Result[List[U8],ImapError]` — Reads exactly `n` literal bytes into a fresh buffer (caller must pre-validate `n <= maxLiteralBytes`).
+- `pub fun ImapWireReader.ResetBuffer(var self)` — Discards any buffered plaintext bytes (used immediately before STARTTLS upgrade).
+- `pub fun ConnectImapTransport(host: String, port: I64, limits: ImapLimits, implicitTls: Bool, serverName: String, rootCaPem: String) -> Result[ImapTransport,ImapError]` — Resolves `host` and connects a TCP stream with bounded timeouts.
+- `pub struct MailboxStatus { pub name: String pub exists: I64 pub recent: I64 pub uidValidity: U64 }` — Summary status returned by `SELECT` (RFC 3501 §6.3.1).
+- `pub struct ImapMessageSummary { pub seq: I64 pub uid: U64 pub subject: String pub from: String pub size: I64 }` — Compact summary for a single fetched IMAP message.
+- `pub enum ImapResponse { TaggedOk(String, String) TaggedNo(String, String) TaggedBad(String, String) Untagged(String) Continuation(String) }` — Classified single IMAP server response line (RFC 3501 §7).
+- `pub enum ImapNodeKind { List Atom Quoted Literal Nil }` — Node category stored inside the Flat Arena IMAP s-expression pool.
+- `pub struct ImapArenaNode { pub kind: ImapNodeKind pub start: I64 pub end: I64 pub firstChild: I32 pub nextSibling: I32 pub childCount: I32 }` — Single flat node in `ImapArena`, linked strictly by `I32` indices (no recursive enums).
+- `pub struct ImapArena { pub nodes: List[ImapArenaNode] pub root: I32 pub source: List[U8] }` — Single flat node in `ImapArena`, linked strictly by `I32` indices (no recursive enums).
+- `pub fun ImapArena.Len(self) -> I64` — Returns the number of nodes currently stored in the arena.
+- `pub fun ImapArena.NodeBytes(self, idx: I32) -> Slice[U8]` — Returns the zero-copy byte slice backing node `idx`.
+- `pub fun ImapArena.NodeString(self, idx: I32) -> String` — Returns the node text decoded as UTF-8 `String` (unescaping quoted strings).
+- `pub fun ImapArena.ChildAt(self, parent: I32, index: I64) -> I32` — Returns the `index`-th direct child of list node `parent`, or `-1` if out of range.
+- `pub fun ImapArena.Children(self, parent: I32) -> List[I32]` — Collects all direct child indices of list node `parent`.
+
