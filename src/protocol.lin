@@ -97,17 +97,23 @@ fun AppendQuoted(sb: StringBuilder, val: String) {
 		sb.Append("\"")
 		return
 	}
-	let escaped = List[U8].WithCapacity(bs.Len() + 4)
+	var segStart: I64 = 0
 	i = 0
 	for i < bs.Len() {
 		let b = bs[i]
 		if b == 34u8 || b == 92u8 {
-			escaped.Push(92u8)
+			if i > segStart {
+				sb.AppendSlice(bs[segStart..i])
+			}
+			sb.AppendByte(92u8)
+			sb.AppendByte(b)
+			segStart = i + 1
 		}
-		escaped.Push(b)
 		i += 1
 	}
-	sb.Append(String.FromBytes(escaped.AsSlice()))
+	if bs.Len() > segStart {
+		sb.AppendSlice(bs[segStart..bs.Len()])
+	}
 	sb.Append("\"")
 }
 
@@ -115,7 +121,7 @@ fun AppendQuoted(sb: StringBuilder, val: String) {
 pub fun FormatSelectCmd(tag: String, mailbox: String) -> String ! ImapError {
 	try ValidateTag(tag)
 	try ValidateCleanText("mailbox", mailbox, false)
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(tag.Len() + mailbox.Len() + 14)
 	sb.Append(tag)
 	sb.Append(" SELECT ")
 	AppendQuoted(sb, mailbox)
@@ -128,7 +134,7 @@ pub fun FormatLoginCmd(tag: String, user: String, pass: String) -> String ! Imap
 	try ValidateTag(tag)
 	try ValidateCleanText("username", user, false)
 	try ValidateCleanText("password", pass, false)
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(tag.Len() + user.Len() + pass.Len() + 18)
 	sb.Append(tag)
 	sb.Append(" LOGIN ")
 	AppendQuoted(sb, user)
@@ -143,7 +149,7 @@ pub fun FormatListCmd(tag: String, reference: String, pattern: String) -> String
 	try ValidateTag(tag)
 	try ValidateCleanText("list reference", reference, true)
 	try ValidateCleanText("list pattern", pattern, false)
-	let sb = StringBuilder.New()
+	let sb = StringBuilder.WithCapacity(tag.Len() + reference.Len() + pattern.Len() + 16)
 	sb.Append(tag)
 	sb.Append(" LIST ")
 	AppendQuoted(sb, reference)
