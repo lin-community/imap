@@ -8,7 +8,9 @@ fun HasCtlOrNewline(bytes: Slice[U8]) -> Bool {
 	var i: I64 = 0
 	for i < bytes.Len() {
 		let b = bytes[i]
-		if b < 32u8 || b == 127u8 { return true }
+		if b < 32u8 || b == 127u8 {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -27,7 +29,8 @@ pub fun ValidateTag(tag: String) -> Unit ! ImapError {
 	for i < bs.Len() {
 		let b = bs[i]
 		// Reject CTL, SP, '+', '(', ')', '{', '%', '*', '"', '\', ']', DEL
-		if b <= 32u8 || b >= 127u8 || b == 43u8 || b == 40u8 || b == 41u8 || b == 123u8 || b == 37u8 || b == 42u8 || b == 34u8 || b == 92u8 || b == 93u8 {
+		if b <= 32u8 || b >= 127u8 || b == 43u8 || b == 40u8 || b == 41u8 || b == 123u8 ||
+				b == 37u8 || b == 42u8 || b == 34u8 || b == 92u8 || b == 93u8 {
 			return .Err(ImapError.New(.InvalidInput, "IMAP tag contains invalid character"))
 		}
 		i += 1
@@ -176,7 +179,8 @@ pub fun FormatStoreCmd(tag: String, seq: I64, mode: String, flags: String) -> St
 	try ValidateCleanText("flags", flags, true)
 	let m = mode.Trim()
 	let mUpper = m.ToAsciiUpper()
-	if mUpper != "+FLAGS" && mUpper != "-FLAGS" && mUpper != "FLAGS" && mUpper != "+FLAGS.SILENT" && mUpper != "-FLAGS.SILENT" && mUpper != "FLAGS.SILENT" {
+	if mUpper != "+FLAGS" && mUpper != "-FLAGS" && mUpper != "FLAGS" &&
+			mUpper != "+FLAGS.SILENT" && mUpper != "-FLAGS.SILENT" && mUpper != "FLAGS.SILENT" {
 		return .Err(ImapError.New(.InvalidInput, "invalid STORE mode: " + m))
 	}
 	.Ok(tag + " STORE " + seq.ToString() + " " + mUpper + " (" + flags.Trim() + ")\r\n")
@@ -213,7 +217,10 @@ pub fun ParseResponseLine(line: String, limits: ImapLimits) -> ImapResponse ! Im
 		}
 	}
 	if end > limits.maxLineBytes {
-		return .Err(ImapError.New(.LimitExceeded, "IMAP response line length " + end.ToString() + " exceeds limit " + limits.maxLineBytes.ToString()))
+		return .Err(ImapError.New(
+			.LimitExceeded,
+			"IMAP response line length " + end.ToString() + " exceeds limit " + limits.maxLineBytes.ToString(),
+		))
 	}
 	bs = bs[0..end]
 	var i: I64 = 0
@@ -231,7 +238,9 @@ pub fun ParseResponseLine(line: String, limits: ImapLimits) -> ImapResponse ! Im
 	_ = try ParseTrailingLiteralSize(bs, limits)
 
 	if bs[0] == 43u8 { // '+' continuation
-		if bs.Len() == 1 { return .Ok(.Continuation("")) }
+		if bs.Len() == 1 {
+			return .Ok(.Continuation(""))
+		}
 		if bs[1] == 32u8 {
 			return .Ok(.Continuation(String.FromBytes(bs[2..bs.Len()])))
 		}
@@ -271,11 +280,21 @@ pub fun ParseResponseLine(line: String, limits: ImapLimits) -> ImapResponse ! Im
 		i += 1
 	}
 	let statusSlice = if sp2 < 0 { afterTag } else { afterTag[0..sp2] }
-	let textSlice = if sp2 < 0 { afterTag[afterTag.Len()..afterTag.Len()] } else { afterTag[sp2 + 1..afterTag.Len()] }
+	let textSlice = if sp2 < 0 {
+		afterTag[afterTag.Len()..afterTag.Len()]
+	} else {
+		afterTag[sp2 + 1..afterTag.Len()]
+	}
 	let text = String.FromBytes(textSlice)
-	if SliceEqAsciiFold(statusSlice, b"ok") { return .Ok(.TaggedOk(tag, text)) }
-	if SliceEqAsciiFold(statusSlice, b"no") { return .Ok(.TaggedNo(tag, text)) }
-	if SliceEqAsciiFold(statusSlice, b"bad") { return .Ok(.TaggedBad(tag, text)) }
+	if SliceEqAsciiFold(statusSlice, b"ok") {
+		return .Ok(.TaggedOk(tag, text))
+	}
+	if SliceEqAsciiFold(statusSlice, b"no") {
+		return .Ok(.TaggedNo(tag, text))
+	}
+	if SliceEqAsciiFold(statusSlice, b"bad") {
+		return .Ok(.TaggedBad(tag, text))
+	}
 	.Err(ImapError.New(.Protocol, "unknown IMAP tagged status: " + String.FromBytes(statusSlice)))
 }
 
@@ -317,7 +336,9 @@ pub fun ParseMailboxStatus(name: String, untaggedLines: List[String]) -> Mailbox
 
 fun ExtractUidValidity(bs: Slice[U8]) -> ?U64 {
 	let needle = b"uidvalidity "
-	if bs.Len() < needle.Len() + 1 { return .None }
+	if bs.Len() < needle.Len() + 1 {
+		return .None
+	}
 	var i: I64 = 0
 	let limit = bs.Len() - needle.Len()
 	for i <= limit {
@@ -327,7 +348,9 @@ fun ExtractUidValidity(bs: Slice[U8]) -> ?U64 {
 			for j < bs.Len() && bs[j] >= 48u8 && bs[j] <= 57u8 {
 				j += 1
 			}
-			if j > start { return ParseU64Digits(bs[start..j]) }
+			if j > start {
+				return ParseU64Digits(bs[start..j])
+			}
 			return .None
 		}
 		i += 1
@@ -338,7 +361,9 @@ fun ExtractUidValidity(bs: Slice[U8]) -> ?U64 {
 /// Parses an untagged `LIST (<flags>) "<delim>" <mailbox>` payload into the mailbox name.
 pub fun ParseListResponseLine(untaggedPayload: String, limits: ImapLimits) -> ?String ! ImapError {
 	let bs = TrimAsciiSlice(untaggedPayload.Bytes())
-	if bs.Len() < 5 || !SliceEqAsciiFold(bs[0..5], b"list ") { return .Ok(.None) }
+	if bs.Len() < 5 || !SliceEqAsciiFold(bs[0..5], b"list ") {
+		return .Ok(.None)
+	}
 	let arena = try ParseSexprArena(bs[5..bs.Len()], limits)
 	let kids = arena.Children(arena.root)
 	if kids.Len() < 3 {
@@ -351,15 +376,23 @@ pub fun ParseListResponseLine(untaggedPayload: String, limits: ImapLimits) -> ?S
 pub fun ParseSearchResponseLine(untaggedPayload: String) -> List[I64] ! ImapError {
 	let out: List[I64] = []
 	let bs = TrimAsciiSlice(untaggedPayload.Bytes())
-	if bs.Len() < 6 || !SliceEqAsciiFold(bs[0..6], b"search") { return .Ok(out) }
-	if bs.Len() == 6 { return .Ok(out) }
-	if bs[6] != 32u8 { return .Ok(out) }
+	if bs.Len() < 6 || !SliceEqAsciiFold(bs[0..6], b"search") {
+		return .Ok(out)
+	}
+	if bs.Len() == 6 {
+		return .Ok(out)
+	}
+	if bs[6] != 32u8 {
+		return .Ok(out)
+	}
 	var i: I64 = 7
 	for i < bs.Len() {
 		for i < bs.Len() && IsImapWs(bs[i]) {
 			i += 1
 		}
-		if i >= bs.Len() { break }
+		if i >= bs.Len() {
+			break
+		}
 		let start = i
 		for i < bs.Len() && !IsImapWs(bs[i]) {
 			i += 1
@@ -388,9 +421,13 @@ pub fun ParseExpungeResponseLine(untaggedPayload: String) -> ?I64 {
 		}
 		i += 1
 	}
-	if sp <= 0 { return .None }
+	if sp <= 0 {
+		return .None
+	}
 	let rest = TrimAsciiSlice(bs[sp + 1..bs.Len()])
-	if !SliceEqAsciiFold(rest, b"expunge") { return .None }
+	if !SliceEqAsciiFold(rest, b"expunge") {
+		return .None
+	}
 	ParseI64Digits(bs[0..sp])
 }
 
@@ -412,14 +449,24 @@ pub fun SplitFetchPayload(untaggedPayload: String) -> ?FetchPayloadSplit {
 		}
 		i += 1
 	}
-	if sp <= 0 { return .None }
+	if sp <= 0 {
+		return .None
+	}
 	let seq = match ParseI64Digits(bs[0..sp]) {
 		.Some(v) => v
 		.None => return .None
 	}
 	let rest = TrimAsciiSlice(bs[sp + 1..bs.Len()])
-	if rest.Len() < 5 || !SliceEqAsciiFold(rest[0..5], b"fetch") { return .None }
-	if rest.Len() > 5 && rest[5] != 32u8 && rest[5] != 40u8 { return .None }
-	let body = if rest.Len() > 5 { TrimAsciiSlice(rest[5..rest.Len()]) } else { rest[5..rest.Len()] }
+	if rest.Len() < 5 || !SliceEqAsciiFold(rest[0..5], b"fetch") {
+		return .None
+	}
+	if rest.Len() > 5 && rest[5] != 32u8 && rest[5] != 40u8 {
+		return .None
+	}
+	let body = if rest.Len() > 5 {
+		TrimAsciiSlice(rest[5..rest.Len()])
+	} else {
+		rest[5..rest.Len()]
+	}
 	.Some(FetchPayloadSplit{ seq: seq; body: body })
 }

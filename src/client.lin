@@ -24,7 +24,13 @@ def ImapClient {
 	}
 
 	/// Connects to an implicit IMAPS server with explicit SNI `serverName` and optional custom `rootCaPem`.
-	pub fun ConnectTlsWithConfig(host: String, port: I64, limits: ImapLimits, serverName: String, rootCaPem: String) -> ImapClient ! ImapError {
+	pub fun ConnectTlsWithConfig(
+		host: String,
+		port: I64,
+		limits: ImapLimits,
+		serverName: String,
+		rootCaPem: String,
+	) -> ImapClient ! ImapError {
 		let tr = try ConnectImapTransport(host, port, limits, true, serverName, rootCaPem)
 		var client = ImapClient{
 			wire: ImapWireReader.New(tr)
@@ -48,7 +54,13 @@ def ImapClient {
 	}
 
 	/// Connects over TCP, performs `STARTTLS`, and verifies TLS 1.3 against `serverName` and optional `rootCaPem`.
-	pub fun ConnectStartTlsWithConfig(host: String, port: I64, limits: ImapLimits, serverName: String, rootCaPem: String) -> ImapClient ! ImapError {
+	pub fun ConnectStartTlsWithConfig(
+		host: String,
+		port: I64,
+		limits: ImapLimits,
+		serverName: String,
+		rootCaPem: String,
+	) -> ImapClient ! ImapError {
 		let tr = try ConnectImapTransport(host, port, limits, false, serverName, rootCaPem)
 		var client = ImapClient{
 			wire: ImapWireReader.New(tr)
@@ -81,7 +93,11 @@ def ImapClient {
 		}
 		// Reject any smuggled plaintext bytes buffered after STARTTLS OK before handshake.
 		client.wire.ResetBuffer()
-		let verifyName = if serverName.Len() > 0 { serverName } else { host }
+		let verifyName = if serverName.Len() > 0 {
+			serverName
+		} else {
+			host
+		}
 		match client.wire.transport.UpgradeTls(verifyName, rootCaPem, limits) {
 			.Ok(_) => .Ok(client)
 			.Err(e) => {
@@ -103,7 +119,9 @@ def ImapClient {
 	}
 
 	fun EnsureOpen(self) -> Unit ! ImapError {
-		if self.closed { return .Err(ImapError.New(.Io, "IMAP client is closed")) }
+		if self.closed {
+			return .Err(ImapError.New(.Io, "IMAP client is closed"))
+		}
 		.Ok(.())
 	}
 
@@ -305,7 +323,9 @@ def ImapClient {
 
 	/// Sends `LOGOUT` and closes the underlying connection.
 	pub fun Logout(var self) -> Unit ! ImapError {
-		if self.closed { return .Ok(.()) }
+		if self.closed {
+			return .Ok(.())
+		}
 		let tag = self.NextTag()
 		let cmd = try FormatLogoutCmd(tag)
 		let res = self.ExecuteCommand(tag, cmd, .Protocol)
@@ -318,7 +338,9 @@ def ImapClient {
 
 	/// Closes the underlying transport immediately without sending `LOGOUT` (idempotent).
 	pub fun Close(var self) {
-		if self.closed { return }
+		if self.closed {
+			return
+		}
 		self.closed = true
 		self.wire.transport.Close()
 	}

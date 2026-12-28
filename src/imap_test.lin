@@ -87,22 +87,22 @@ fun TestFormatCommandsAndEscaping(t: ^testing.Test) {
 	let sel = t.AssertOk(FormatSelectCmd("A001", "INBOX"))
 	t.Equal(sel, "A001 SELECT \"INBOX\"\r\n")
 
-	let selQuoted = t.AssertOk(FormatSelectCmd("A002", "Team \"Core\" \\Archive"))
+	let selQuoted = t.AssertOk(FormatSelectCmd("A002", #"Team "Core" \Archive"#))
 	t.Equal(selQuoted, "A002 SELECT \"Team \\\"Core\\\" \\\\Archive\"\r\n")
 
-	let login = t.AssertOk(FormatLoginCmd("A003", "alice@example.com", "p@\"ss\\word"))
+	let login = t.AssertOk(FormatLoginCmd("A003", "alice@example.com", #"p@"ss\word"#))
 	t.Equal(login, "A003 LOGIN \"alice@example.com\" \"p@\\\"ss\\\\word\"\r\n")
 
 	let listCmd = t.AssertOk(FormatListCmd("A004", "", "*"))
 	t.Equal(listCmd, "A004 LIST \"\" \"*\"\r\n")
 
-	let searchCmd = t.AssertOk(FormatSearchCmd("A005", "  UNSEEN FROM \"bob\"  "))
+	let searchCmd = t.AssertOk(FormatSearchCmd("A005", #"  UNSEEN FROM "bob"  "#))
 	t.Equal(searchCmd, "A005 SEARCH UNSEEN FROM \"bob\"\r\n")
 
 	let fetchCmd = t.AssertOk(FormatFetchSummaryCmd("A006", 42))
 	t.Equal(fetchCmd, "A006 FETCH 42 (UID RFC822.SIZE ENVELOPE)\r\n")
 
-	let storeCmd = t.AssertOk(FormatStoreCmd("A007", 42, "+flags.silent", "\\Seen \\Deleted"))
+	let storeCmd = t.AssertOk(FormatStoreCmd("A007", 42, "+flags.silent", #"\Seen \Deleted"#))
 	t.Equal(storeCmd, "A007 STORE 42 +FLAGS.SILENT (\\Seen \\Deleted)\r\n")
 
 	let expungeCmd = t.AssertOk(FormatExpungeCmd("A008"))
@@ -118,19 +118,25 @@ fun TestFormatCommandsAndEscaping(t: ^testing.Test) {
 @Test
 fun TestParseMailboxStatusListSearchExpunge(t: ^testing.Test) {
 	let limits = ImapLimits.Default()
-	let selectLines: List[String] = ["172 EXISTS", "1 RECENT", "FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)", "OK [UIDVALIDITY 3857529045] UIDs valid", "OK [UIDNEXT 4392] Predicted next UID"]
+	let selectLines: List[String] = [
+		"172 EXISTS",
+		"1 RECENT",
+		#"FLAGS (\Answered \Flagged \Deleted \Seen \Draft)"#,
+		"OK [UIDVALIDITY 3857529045] UIDs valid",
+		"OK [UIDNEXT 4392] Predicted next UID",
+	]
 	let st = ParseMailboxStatus("INBOX", selectLines)
 	t.Equal(st.name, "INBOX")
 	t.Equal(st.exists, 172)
 	t.Equal(st.recent, 1)
 	t.Equal(st.uidValidity, 3857529045u64)
 
-	let list1 = t.AssertOk(ParseListResponseLine("LIST (\\HasNoChildren) \"/\" \"Sent Messages\"", limits))
+	let list1 = t.AssertOk(ParseListResponseLine(#"LIST (\HasNoChildren) "/" "Sent Messages""#, limits))
 	match list1 {
 		.Some(name) => t.Equal(name, "Sent Messages")
 		.None => t.Assert(false, "expected mailbox name")
 	}
-	let list2 = t.AssertOk(ParseListResponseLine("LIST (\\Noselect) \"/\" INBOX", limits))
+	let list2 = t.AssertOk(ParseListResponseLine(#"LIST (\Noselect) "/" INBOX"#, limits))
 	match list2 {
 		.Some(name) => t.Equal(name, "INBOX")
 		.None => t.Assert(false, "expected unquoted mailbox name")
@@ -155,7 +161,7 @@ fun TestParseMailboxStatusListSearchExpunge(t: ^testing.Test) {
 fun TestParseFetchEnvelopeAndLiteralBody(t: ^testing.Test) {
 	let limits = ImapLimits.Default()
 	// Standard RFC 3501 ENVELOPE response
-	let envLine = "12 FETCH (UID 9001 RFC822.SIZE 4280 ENVELOPE (\"Mon, 7 Feb 1994 21:52:25 -0800 (PST)\" \"Hello \\\"IMAP\\\"\" ((\"Alice Smith\" NIL \"alice\" \"example.com\")) ((\"Alice Smith\" NIL \"alice\" \"example.com\")) ((\"Alice Smith\" NIL \"alice\" \"example.com\")) ((NIL NIL \"bob\" \"example.org\")) NIL NIL NIL \"<msg-1@example.com>\"))"
+	let envLine = #"12 FETCH (UID 9001 RFC822.SIZE 4280 ENVELOPE ("Mon, 7 Feb 1994 21:52:25 -0800 (PST)" "Hello \"IMAP\"" (("Alice Smith" NIL "alice" "example.com")) (("Alice Smith" NIL "alice" "example.com")) (("Alice Smith" NIL "alice" "example.com")) ((NIL NIL "bob" "example.org")) NIL NIL NIL "<msg-1@example.com>"))"#
 	match SplitFetchPayload(envLine) {
 		.Some(pair) => {
 			t.Equal(pair.seq, 12)
@@ -163,7 +169,7 @@ fun TestParseFetchEnvelopeAndLiteralBody(t: ^testing.Test) {
 			t.Equal(summary.seq, 12)
 			t.Equal(summary.uid, 9001u64)
 			t.Equal(summary.size, 4280)
-			t.Equal(summary.subject, "Hello \"IMAP\"")
+			t.Equal(summary.subject, #"Hello "IMAP""#)
 			t.Equal(summary.from, "Alice Smith <alice@example.com>")
 		}
 		.None => t.Assert(false, "expected FETCH split")
@@ -171,7 +177,8 @@ fun TestParseFetchEnvelopeAndLiteralBody(t: ^testing.Test) {
 
 	// Literal BODY[HEADER.FIELDS (SUBJECT FROM)] response
 	let hdr = "Subject: Pure Lin Literal\r\nFrom: Bob <bob@example.org>\r\n\r\n"
-	let raw = "7 FETCH (UID 42 RFC822.SIZE 1024 BODY[HEADER.FIELDS (SUBJECT FROM)] {" + hdr.Len().ToString() + "}\r\n" + hdr + ")"
+	let raw = "7 FETCH (UID 42 RFC822.SIZE 1024 BODY[HEADER.FIELDS (SUBJECT FROM)] {" +
+		hdr.Len().ToString() + "}\r\n" + hdr + ")"
 	match SplitFetchPayload(raw) {
 		.Some(pair) => {
 			let summary = t.AssertOk(ParseFetchSummaryFromBytes(pair.seq, pair.body, limits))
@@ -187,7 +194,9 @@ fun TestParseFetchEnvelopeAndLiteralBody(t: ^testing.Test) {
 
 @Test
 fun TestAdversarialCrlfAndControlInjection(t: ^testing.Test) {
-	let badInputs: List[String] = ["INBOX\r\nA99 LOGOUT", "INBOX\nEVIL", "INBOX\rEVIL", "INBOX\0NULL"]
+	let badInputs: List[String] = [
+		"INBOX\r\nA99 LOGOUT", "INBOX\nEVIL", "INBOX\rEVIL", "INBOX\0NULL",
+	]
 	for bad in badInputs {
 		match FormatSelectCmd("A1", bad) {
 			.Ok(_) => t.Assert(false, "mailbox injection must fail")
@@ -325,7 +334,9 @@ fun TestDifferentialEnvelopeAndStress1000(t: ^testing.Test) {
 	for i < 1000 {
 		let subj = "Msg " + i.ToString() + " status=ok"
 		let user = "user" + (i % 97).ToString()
-		let raw = (i + 1).ToString() + " FETCH (UID " + (10000 + i).ToString() + " RFC822.SIZE " + (512 + i).ToString() + " ENVELOPE (\"date\" \"" + subj + "\" ((NIL NIL \"" + user + "\" \"example.com\")) NIL NIL NIL NIL NIL NIL \"<id>\"))"
+		let raw = (i + 1).ToString() + " FETCH (UID " + (10000 + i).ToString() + " RFC822.SIZE " +
+			(512 + i).ToString() + #" ENVELOPE ("date" ""# + subj + #"" ((NIL NIL ""# + user +
+			#"" "example.com")) NIL NIL NIL NIL NIL NIL "<id>"))"#
 		match SplitFetchPayload(raw) {
 			.Some(pair) => {
 				let s = t.AssertOk(ParseFetchSummaryFromBytes(pair.seq, pair.body, limits))

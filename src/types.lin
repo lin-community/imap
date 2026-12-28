@@ -76,11 +76,15 @@ def ImapArena {
 
 	/// Returns the `index`-th direct child of list node `parent`, or `-1` if out of range.
 	pub fun ChildAt(self, parent: I32, index: I64) -> I32 {
-		if parent < 0 || index < 0 { return -1 }
+		if parent < 0 || index < 0 {
+			return -1
+		}
 		var cur = self.nodes[parent as I64].firstChild
 		var i: I64 = 0
 		for cur >= 0 {
-			if i == index { return cur }
+			if i == index {
+				return cur
+			}
 			cur = self.nodes[cur as I64].nextSibling
 			i += 1
 		}
@@ -90,7 +94,9 @@ def ImapArena {
 	/// Collects all direct child indices of list node `parent`.
 	pub fun Children(self, parent: I32) -> List[I32] {
 		let out: List[I32] = []
-		if parent < 0 { return out }
+		if parent < 0 {
+			return out
+		}
 		var cur = self.nodes[parent as I64].firstChild
 		for cur >= 0 {
 			out.Push(cur)
@@ -111,7 +117,9 @@ fun UnescapeQuotedBytes(src: Slice[U8]) -> String {
 		}
 		i += 1
 	}
-	if !hasEscape { return String.FromBytes(src) }
+	if !hasEscape {
+		return String.FromBytes(src)
+	}
 	let out = List[U8].WithCapacity(src.Len())
 	i = 0
 	for i < src.Len() {

@@ -116,9 +116,11 @@ fun MockServeSession(tcp: net.TcpStream, opts: MockImapOpts) -> MockImapResult {
 				resp = tag + " OK LOGIN completed\r\n"
 			}
 		} else if upper.StartsWith("LIST ") {
-			resp = "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren) \"/\" \"Sent Items\"\r\n" + tag + " OK LIST completed\r\n"
+			resp = "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren) \"/\" \"Sent Items\"\r\n" +
+				tag + " OK LIST completed\r\n"
 		} else if upper.StartsWith("SELECT ") {
-			resp = "* 3 EXISTS\r\n* 1 RECENT\r\n* OK [UIDVALIDITY 424242] UIDs valid\r\n" + tag + " OK [READ-WRITE] SELECT completed\r\n"
+			resp = "* 3 EXISTS\r\n* 1 RECENT\r\n* OK [UIDVALIDITY 424242] UIDs valid\r\n" + tag +
+				" OK [READ-WRITE] SELECT completed\r\n"
 		} else if upper.StartsWith("SEARCH ") {
 			resp = "* SEARCH 1 3\r\n" + tag + " OK SEARCH completed\r\n"
 		} else if upper.StartsWith("FETCH ") {
@@ -126,9 +128,11 @@ fun MockServeSession(tcp: net.TcpStream, opts: MockImapOpts) -> MockImapResult {
 				resp = "* 1 FETCH (BODY[] {999999999}\r\n"
 			} else if opts.useLiteralBody {
 				let hdr = "Subject: Mock Literal Mail\r\nFrom: Sender <sender@example.com>\r\n\r\n"
-				resp = "* 1 FETCH (UID 77 RFC822.SIZE 512 BODY[HEADER.FIELDS (SUBJECT FROM)] {" + hdr.Len().ToString() + "}\r\n" + hdr + ")\r\n" + tag + " OK FETCH completed\r\n"
+				resp = "* 1 FETCH (UID 77 RFC822.SIZE 512 BODY[HEADER.FIELDS (SUBJECT FROM)] {" +
+					hdr.Len().ToString() + "}\r\n" + hdr + ")\r\n" + tag + " OK FETCH completed\r\n"
 			} else {
-				resp = "* 1 FETCH (UID 101 RFC822.SIZE 2048 ENVELOPE (\"Wed, 23 Dec 2026 10:00:00 +0000\" \"Welcome to Lin IMAP\" ((\"Alice\" NIL \"alice\" \"example.com\")) NIL NIL NIL NIL NIL NIL \"<1@example.com>\"))\r\n" + tag + " OK FETCH completed\r\n"
+				resp = "* 1 FETCH (UID 101 RFC822.SIZE 2048 ENVELOPE (\"Wed, 23 Dec 2026 10:00:00 +0000\" \"Welcome to Lin IMAP\" ((\"Alice\" NIL \"alice\" \"example.com\")) NIL NIL NIL NIL NIL NIL \"<1@example.com>\"))\r\n" +
+					tag + " OK FETCH completed\r\n"
 			}
 		} else if upper.StartsWith("STORE ") {
 			resp = "* 1 FETCH (FLAGS (\\Seen \\Deleted))\r\n" + tag + " OK STORE completed\r\n"
@@ -176,7 +180,7 @@ fun MockServeMany(listener: net.TcpListener, opts: MockImapOpts) -> I64 {
 	var okCount: I64 = 0
 	var i: I64 = 0
 	for i < opts.connCount {
-		var ln = listener
+		let ln = listener
 		match ln.Accept() {
 			.Ok(tcp) => {
 				let res = MockServeSession(tcp, opts)

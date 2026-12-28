@@ -80,8 +80,12 @@ def ImapTransport {
 
 	/// Appends up to `max` bytes from the wire into `buf`. Returns `0` on clean EOF.
 	pub fun ReadInto(var self, buf: List[U8], max: I64) -> I64 ! ImapError {
-		if max < 0 { return .Err(ImapError.New(.InvalidInput, "negative read limit")) }
-		if max == 0 { return .Ok(0) }
+		if max < 0 {
+			return .Err(ImapError.New(.InvalidInput, "negative read limit"))
+		}
+		if max == 0 {
+			return .Ok(0)
+		}
 		match *self {
 			.Plain(s) => {
 				var tcp = s
@@ -111,7 +115,9 @@ def ImapTransport {
 
 	/// Writes all bytes of `data` to the transport.
 	pub fun WriteBytes(var self, data: Slice[U8]) -> Unit ! ImapError {
-		if data.Len() == 0 { return .Ok(.()) }
+		if data.Len() == 0 {
+			return .Ok(.())
+		}
 		match *self {
 			.Plain(s) => {
 				var tcp = s
@@ -187,7 +193,9 @@ def ImapWireReader {
 	}
 
 	fun Compact(var self) {
-		if self.off == 0 { return }
+		if self.off == 0 {
+			return
+		}
 		if self.off >= self.buf.Len() {
 			self.buf.Clear()
 			self.off = 0
@@ -244,7 +252,11 @@ def ImapWireReader {
 			if avail >= maxRaw {
 				return .Err(ImapError.New(.LimitExceeded, "IMAP line exceeds maxLineBytes"))
 			}
-			let readCap = if maxRaw - avail < 8192 { maxRaw - avail } else { 8192 }
+			let readCap = if maxRaw - avail < 8192 {
+				maxRaw - avail
+			} else {
+				8192
+			}
 			let prevOff = self.off
 			let got = try self.Fill(readCap)
 			if self.off != prevOff || prevOff > 0 {
@@ -294,7 +306,14 @@ def ImapWireReader {
 
 /// Resolves `host` and connects a TCP stream with bounded timeouts.
 /// When `implicitTls` is `true`, performs verified TLS 1.3 handshake before returning.
-pub fun ConnectImapTransport(host: String, port: I64, limits: ImapLimits, implicitTls: Bool, serverName: String, rootCaPem: String) -> ImapTransport ! ImapError {
+pub fun ConnectImapTransport(
+	host: String,
+	port: I64,
+	limits: ImapLimits,
+	implicitTls: Bool,
+	serverName: String,
+	rootCaPem: String,
+) -> ImapTransport ! ImapError {
 	try limits.Validate()
 	try ValidateCleanText("host", host, false)
 	if port <= 0 || port > 65535 {
@@ -305,7 +324,9 @@ pub fun ConnectImapTransport(host: String, port: I64, limits: ImapLimits, implic
 		.Err(e) => {
 			// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-047 (macOS getaddrinfo layout bug for localhost)
 			if host.ToAsciiLower() == "localhost" {
-				let loopback: List[net.IpAddr] = [net.IpAddr.LocalhostV4(), net.IpAddr.LocalhostV6()]
+				let loopback: List[net.IpAddr] = [
+					net.IpAddr.LocalhostV4(), net.IpAddr.LocalhostV6(),
+				]
 				loopback
 			} else {
 				return .Err(ImapError.New(.Io, "failed to resolve host '" + host + "': " + e.ToString()))
@@ -315,7 +336,7 @@ pub fun ConnectImapTransport(host: String, port: I64, limits: ImapLimits, implic
 	if ips.Len() == 0 {
 		return .Err(ImapError.New(.Io, "no addresses resolved for host '" + host + "'"))
 	}
-	let opts = net.ConnectOptions{
+	let opts = net.ConnectConfig{
 		timeout: time.Duration.FromMillis(limits.timeoutMs)
 		noDelay: true
 		keepAlive: false
@@ -329,9 +350,13 @@ pub fun ConnectImapTransport(host: String, port: I64, limits: ImapLimits, implic
 				tcp.SetReadTimeout(time.Duration.FromMillis(limits.timeoutMs))
 				tcp.SetWriteTimeout(time.Duration.FromMillis(limits.timeoutMs))
 				_ = tcp.SetNoDelay(true)
-				var tr = ImapTransport.Plain(tcp)
+				let tr = ImapTransport.Plain(tcp)
 				if implicitTls {
-					let verifyName = if serverName.Len() > 0 { serverName } else { host }
+					let verifyName = if serverName.Len() > 0 {
+						serverName
+					} else {
+						host
+					}
 					match tr.UpgradeTls(verifyName, rootCaPem, limits) {
 						.Ok(_) => return .Ok(tr)
 						.Err(e) => {
