@@ -355,3 +355,50 @@ fun TestDifferentialEnvelopeAndStress1000(t: ^testing.Test) {
 	// Sum of (512 + i) for i = 0..999 = 1000*512 + 999*1000/2 = 512000 + 499500 = 1011500
 	t.Equal(checksum, 1011500)
 }
+
+@Test
+fun TestFastPathsLongSelectEnvelopeEscapesAndBase64Streaming(t: ^testing.Test) {
+	let limits = ImapLimits.Default()
+
+	// 1. FormatSelectCmd > 128-byte fallback path (with escaped quotes/backslashes)
+	let sb = StringBuilder.WithCapacity(160)
+	var i: I64 = 0
+	for i < 140 {
+		sb.AppendByte(b'm')
+		i += 1
+	}
+	sb.Append(#"/"q"\end"#)
+	let longMb = sb.Build()
+	let longCmd = t.AssertOk(FormatSelectCmd("A99", longMb))
+	t.Assert(longCmd.Len() > 160, "long SELECT command must exceed 128-byte stack threshold")
+	t.Equal(longCmd.Slice(0, 12), "A99 SELECT \"")
+	t.Equal(longCmd.Slice(longCmd.Len() - 13, longCmd.Len()), "\\\"q\\\"\\\\end\"\r\n")
+
+	// 2. Envelope address formatting with escaped quotes in display name, empty host, and name-only
+	let envRaw = #"1 FETCH (UID 7 ENVELOPE ("d" "S" (("A \"B\" C" NIL "u" "h.io")) NIL NIL NIL NIL NIL NIL "<id>"))"#
+	match SplitFetchPayload(envRaw) {
+		.Some(pair) => {
+			let s = t.AssertOk(ParseFetchSummaryFromBytes(pair.seq, pair.body, limits))
+			t.Equal(s.from, #"A "B" C <u@h.io>"#)
+		}
+		.None => t.Assert(false, "expected FETCH split")
+	}
+	let nameOnlyRaw = #"2 FETCH (UID 8 ENVELOPE ("d" "S" (("GroupName" NIL NIL NIL)) NIL NIL NIL NIL NIL NIL "<id>"))"#
+	match SplitFetchPayload(nameOnlyRaw) {
+		.Some(pair) => {
+			let s = t.AssertOk(ParseFetchSummaryFromBytes(pair.seq, pair.body, limits))
+			t.Equal(s.from, "GroupName")
+		}
+		.None => t.Assert(false, "expected FETCH split")
+	}
+
+	// 3. Streaming whitespace-skipping DecodeBase64Mime with CRLF, tabs, padding, and maxBytes cap
+	let b64 = t.AssertOk(DecodeBase64Mime("  SGVs\r\n\tbG8s\nIHdv\r\ncmxkIQ==  ", 64))
+	t.Equal(String.FromBytes(b64.AsSlice()), "Hello, world!")
+	let b64Pad1 = t.AssertOk(DecodeBase64Mime("YWI=", 16))
+	t.Equal(String.FromBytes(b64Pad1.AsSlice()), "ab")
+	match DecodeBase64Mime("SGVsbG8=", 3) {
+		.Ok(_) => t.Assert(false, "expected LimitExceeded when base64 exceeds maxBytes")
+		.Err(e) => AssertImapErrKind(t, e.kind, .LimitExceeded, "base64 maxBytes")
+	}
+}

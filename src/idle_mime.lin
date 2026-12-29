@@ -246,27 +246,46 @@ pub fun DecodeBase64Mime(src: String, maxBytes: I64) -> List[U8] ! ImapError {
 	if maxBytes < 0 {
 		return .Err(ImapError.New(.InvalidInput, "maxBytes must be >= 0"))
 	}
-	let clean: List[U8] = []
-	for b in src.Bytes() {
+	let raw = src.Bytes()
+	let rn = raw.Len()
+	var nonWs: I64 = 0
+	var i: I64 = 0
+	for i < rn {
+		let b = raw[i]
 		if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' {
-			clean.Push(b)
+			nonWs += 1
 		}
+		i += 1
 	}
-	let n = clean.Len()
-	if n == 0 {
+	if nonWs == 0 {
 		return .Ok([])
 	}
-	if n % 4 != 0 {
+	if nonWs % 4 != 0 {
 		return .Err(ImapError.New(.Protocol, "invalid MIME base64 length"))
 	}
-	let estOut = n / 4 * 3
+	let estOut = nonWs / 4 * 3
 	let out = List[U8].WithCapacity(if estOut > maxBytes { maxBytes } else { estOut })
-	var i: I64 = 0
-	for i < n {
-		let c0 = clean[i]
-		let c1 = clean[i + 1]
-		let c2 = clean[i + 2]
-		let c3 = clean[i + 3]
+	var q = Array[U8, 4].Zero()
+	var qLen: I64 = 0
+	var seenNonWs: I64 = 0
+	i = 0
+	for i < rn {
+		let b = raw[i]
+		i += 1
+		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+			continue
+		}
+		q[qLen] = b
+		qLen += 1
+		seenNonWs += 1
+		if qLen < 4 {
+			continue
+		}
+		qLen = 0
+		let c0 = q[0]
+		let c1 = q[1]
+		let c2 = q[2]
+		let c3 = q[3]
 		let v0 = B64ValMime(c0)
 		let v1 = B64ValMime(c1)
 		if v0 < 0 || v1 < 0 {
@@ -277,7 +296,7 @@ pub fun DecodeBase64Mime(src: String, maxBytes: I64) -> List[U8] ! ImapError {
 		}
 		out.Push(((v0 << 2) | (v1 >> 4)) as U8)
 		if c2 == b'=' {
-			if c3 != b'=' || i + 4 != n {
+			if c3 != b'=' || seenNonWs != nonWs {
 				return .Err(ImapError.New(.Protocol, "invalid MIME base64 padding"))
 			}
 			break
@@ -291,7 +310,7 @@ pub fun DecodeBase64Mime(src: String, maxBytes: I64) -> List[U8] ! ImapError {
 		}
 		out.Push((((v1 & 0x0F) << 4) | (v2 >> 2)) as U8)
 		if c3 == b'=' {
-			if i + 4 != n {
+			if seenNonWs != nonWs {
 				return .Err(ImapError.New(.Protocol, "invalid MIME base64 padding"))
 			}
 			break
@@ -304,7 +323,6 @@ pub fun DecodeBase64Mime(src: String, maxBytes: I64) -> List[U8] ! ImapError {
 			return .Err(ImapError.New(.LimitExceeded, "decoded base64 exceeds maxDecodedBytes"))
 		}
 		out.Push((((v2 & 0x03) << 6) | v3) as U8)
-		i += 4
 	}
 	.Ok(out)
 }
@@ -329,7 +347,7 @@ pub fun DecodeQuotedPrintable(src: String, maxBytes: I64) -> List[U8] ! ImapErro
 	}
 	let bytes = src.Bytes()
 	let n = bytes.Len()
-	let out: List[U8] = []
+	let out = List[U8].WithCapacity(if n > maxBytes { maxBytes } else { n })
 	var i: I64 = 0
 	for i < n {
 		let b = bytes[i]

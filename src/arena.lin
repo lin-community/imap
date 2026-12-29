@@ -4,12 +4,14 @@
 //! nested server responses cannot overflow the call stack or trigger recursive enum bugs.
 
 /// Checks whether byte `b` is ASCII whitespace (space or horizontal tab).
+@Inline
 @NoGC
 fun IsImapWs(b: U8) -> Bool {
 	b == 32u8 || b == 9u8
 }
 
 /// Checks whether byte `b` terminates an unquoted IMAP atom.
+@Inline
 @NoGC
 fun IsAtomDelim(b: U8) -> Bool {
 	b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 40u8 || b == 41u8 || b == 123u8 || b == 34u8 || b == 0u8
@@ -18,11 +20,12 @@ fun IsAtomDelim(b: U8) -> Bool {
 /// Case-insensitive ASCII comparison between a byte slice and a lowercase/mixed ASCII literal.
 @NoGC
 pub fun SliceEqAsciiFold(a: Slice[U8], b: Slice[U8]) -> Bool {
-	if a.Len() != b.Len() {
+	let n = a.Len()
+	if n != b.Len() {
 		return false
 	}
 	var i: I64 = 0
-	for i < a.Len() {
+	for i < n {
 		var ca = a[i]
 		var cb = b[i]
 		if ca >= 65u8 && ca <= 90u8 {
@@ -66,13 +69,14 @@ pub fun TrimAsciiSlice(s: Slice[U8]) -> Slice[U8] {
 /// Parses an unsigned decimal integer strictly from ASCII digits with overflow guard.
 @NoGC
 pub fun ParseU64Digits(s: Slice[U8]) -> ?U64 {
-	if s.Len() == 0 {
+	let n = s.Len()
+	if n == 0 {
 		return .None
 	}
 	var acc: U64 = 0u64
 	let maxDiv10: U64 = 1844674407370955161u64
 	var i: I64 = 0
-	for i < s.Len() {
+	for i < n {
 		let b = s[i]
 		if b < 48u8 || b > 57u8 {
 			return .None
@@ -90,13 +94,14 @@ pub fun ParseU64Digits(s: Slice[U8]) -> ?U64 {
 /// Parses a non-negative `I64` strictly from ASCII digits with overflow guard.
 @NoGC
 pub fun ParseI64Digits(s: Slice[U8]) -> ?I64 {
-	if s.Len() == 0 {
+	let n = s.Len()
+	if n == 0 {
 		return .None
 	}
 	var acc: I64 = 0
 	let maxDiv10: I64 = 922337203685477580
 	var i: I64 = 0
-	for i < s.Len() {
+	for i < n {
 		let b = s[i]
 		if b < 48u8 || b > 57u8 {
 			return .None
@@ -151,86 +156,86 @@ pub fun ParseTrailingLiteralSize(line: Slice[U8], limits: ImapLimits) -> ?I64 ! 
 	.Ok(.Some(size))
 }
 
-struct ArenaStackFrame {
-	nodeIdx: I32
-	lastChild: I32
-}
-
-fun AppendArenaNode(nodes: List[ImapArenaNode], stack: List[ArenaStackFrame], node: ImapArenaNode) -> I32 ! ImapError {
-	if nodes.Len() >= IMAP_MAX_ARENA_NODES {
+@Inline
+fun PushArenaNode(
+	nodes: List[ImapArenaNode],
+	var stackNode: Array[I32, 65],
+	var stackLast: Array[I32, 65],
+	sp: I64,
+	node: ImapArenaNode,
+) -> I32 ! ImapError {
+	let curLen = nodes.Len()
+	if curLen >= IMAP_MAX_ARENA_NODES {
 		return .Err(ImapError.New(.LimitExceeded, "IMAP arena node budget exceeded"))
 	}
-	let idx = nodes.Len() as I32
+	let idx = curLen as I32
 	nodes.Push(node)
-	if stack.Len() > 0 {
-		let topPos = stack.Len() - 1
-		var frame = stack[topPos]
-		let parentPos = frame.nodeIdx as I64
+	if sp > 0 {
+		let topPos = sp - 1
+		let parentPos = stackNode[topPos] as I64
+		let lastChild = stackLast[topPos]
 		var parent = nodes[parentPos]
-		if frame.lastChild < 0 {
+		if lastChild < 0 {
 			parent.firstChild = idx
 		} else {
-			var prev = nodes[frame.lastChild as I64]
+			var prev = nodes[lastChild as I64]
 			prev.nextSibling = idx
-			nodes.Set(frame.lastChild as I64, prev)
+			nodes.Set(lastChild as I64, prev)
 		}
 		parent.childCount = parent.childCount + 1
 		nodes.Set(parentPos, parent)
-		frame.lastChild = idx
-		stack.Set(topPos, frame)
+		stackLast[topPos] = idx
 	}
 	.Ok(idx)
 }
 
-/// Parses an IMAP s-expression byte sequence into a Flat Arena (`ImapArena`).
-/// Enforces `IMAP_MAX_DEPTH`, `IMAP_MAX_ARENA_NODES`, and `limits.maxLiteralBytes` prior to slicing.
-pub fun ParseSexprArena(input: Slice[U8], limits: ImapLimits) -> ImapArena ! ImapError {
+/// Parses an IMAP s-expression byte sequence into flat `ImapArenaNode` storage without cloning `input`.
+/// Uses a fixed 65-frame stack array (`IMAP_MAX_DEPTH + 1`) to avoid heap stack allocations.
+fun ParseSexprNodes(input: Slice[U8], limits: ImapLimits, initCap: I64) -> List[ImapArenaNode] ! ImapError {
 	try limits.Validate()
 	let n = input.Len()
-	let src = List[U8].WithCapacity(n)
-	if n > 0 {
-		src.AppendSlice(input)
-	}
-	let nodeCap = if n < 64 {
-		16
-	} else if n < 1024 {
-		48
-	} else {
-		64
-	}
-	let nodes = List[ImapArenaNode].WithCapacity(nodeCap)
-	let stack = List[ArenaStackFrame].WithCapacity(8)
-	let rootIdx = try AppendArenaNode(nodes, stack, ImapArenaNode{ kind: .List; start: 0; end: n })
-	stack.Push(ArenaStackFrame{ nodeIdx: rootIdx; lastChild: -1 })
+	let nodes = List[ImapArenaNode].WithCapacity(initCap)
+	var stackNode = Array[I32, 65].Zero()
+	var stackLast = Array[I32, 65].Zero()
+	nodes.Push(ImapArenaNode{ kind: .List; start: 0; end: n })
+	stackNode[0] = 0i32
+	stackLast[0] = -1i32
+	var sp: I64 = 1
 
 	var i: I64 = 0
 	for i < n {
 		let b = input[i]
-		if IsImapWs(b) {
+		if b == 32u8 || b == 9u8 {
 			i += 1
 			continue
 		}
 		if b == 40u8 { // '('
-			if stack.Len() > IMAP_MAX_DEPTH {
+			if sp > IMAP_MAX_DEPTH {
 				return .Err(ImapError.New(
 					.LimitExceeded,
 					"IMAP response nesting exceeds maximum depth " + IMAP_MAX_DEPTH.ToString(),
 				))
 			}
-			let listIdx = try AppendArenaNode(nodes, stack, ImapArenaNode{ kind: .List; start: i; end: i + 1 })
-			stack.Push(ArenaStackFrame{ nodeIdx: listIdx; lastChild: -1 })
+			let listIdx = try PushArenaNode(
+				nodes,
+				var stackNode,
+				var stackLast,
+				sp,
+				ImapArenaNode{ kind: .List; start: i; end: i + 1 },
+			)
+			stackNode[sp] = listIdx
+			stackLast[sp] = -1i32
+			sp += 1
 			i += 1
 		} else if b == 41u8 { // ')'
-			if stack.Len() <= 1 {
+			if sp <= 1 {
 				return .Err(ImapError.New(.Protocol, "unexpected ')' in IMAP response"))
 			}
-			let popped = match stack.Pop() {
-				.Some(f) => f
-				.None => return .Err(ImapError.New(.Protocol, "unexpected ')' in IMAP response"))
-			}
-			var node = nodes[popped.nodeIdx as I64]
+			sp -= 1
+			let closedIdx = stackNode[sp] as I64
+			var node = nodes[closedIdx]
 			node.end = i + 1
-			nodes.Set(popped.nodeIdx as I64, node)
+			nodes.Set(closedIdx, node)
 			i += 1
 		} else if b == 34u8 { // '"'
 			i += 1
@@ -238,17 +243,17 @@ pub fun ParseSexprArena(input: Slice[U8], limits: ImapLimits) -> ImapArena ! Ima
 			var closed = false
 			for i < n {
 				let c = input[i]
-				if c == 0u8 || c == 13u8 || c == 10u8 {
-					return .Err(ImapError.New(.Protocol, "control character inside IMAP quoted string"))
+				if c == 34u8 {
+					closed = true
+					break
 				}
 				if c == 92u8 {
 					if i + 1 >= n {
 						return .Err(ImapError.New(.Protocol, "truncated escape sequence in IMAP quoted string"))
 					}
 					i += 2
-				} else if c == 34u8 {
-					closed = true
-					break
+				} else if c == 0u8 || c == 13u8 || c == 10u8 {
+					return .Err(ImapError.New(.Protocol, "control character inside IMAP quoted string"))
 				} else {
 					i += 1
 				}
@@ -256,7 +261,7 @@ pub fun ParseSexprArena(input: Slice[U8], limits: ImapLimits) -> ImapArena ! Ima
 			if !closed {
 				return .Err(ImapError.New(.Protocol, "unterminated IMAP quoted string"))
 			}
-			_ = try AppendArenaNode(nodes, stack, ImapArenaNode{ kind: .Quoted; start: start; end: i })
+			_ = try PushArenaNode(nodes, var stackNode, var stackLast, sp, ImapArenaNode{ kind: .Quoted; start: start; end: i })
 			i += 1
 		} else if b == 123u8 { // '{' literal
 			i += 1
@@ -295,7 +300,13 @@ pub fun ParseSexprArena(input: Slice[U8], limits: ImapLimits) -> ImapArena ! Ima
 			if litLen > n - i {
 				return .Err(ImapError.New(.Protocol, "truncated IMAP literal payload"))
 			}
-			_ = try AppendArenaNode(nodes, stack, ImapArenaNode{ kind: .Literal; start: i; end: i + litLen })
+			_ = try PushArenaNode(
+				nodes,
+				var stackNode,
+				var stackLast,
+				sp,
+				ImapArenaNode{ kind: .Literal; start: i; end: i + litLen },
+			)
 			i += litLen
 		} else if b == 13u8 || b == 10u8 {
 			// Skip bare line breaks separating a completed literal from trailing tokens
@@ -304,8 +315,6 @@ pub fun ParseSexprArena(input: Slice[U8], limits: ImapLimits) -> ImapArena ! Ima
 			return .Err(ImapError.New(.Protocol, "NUL byte in IMAP response"))
 		} else {
 			let start = i
-			// Keep bracketed section tokens like BODY[HEADER.FIELDS (SUBJECT FROM)] readable:
-			// treat standard atom delimiters carefully, stopping at space/parens/quotes/brace.
 			var bracketDepth: I64 = 0
 			for i < n {
 				let c = input[i]
@@ -323,46 +332,151 @@ pub fun ParseSexprArena(input: Slice[U8], limits: ImapLimits) -> ImapArena ! Ima
 					i += 1
 				}
 			}
-			let tok = input[start..i]
-			let kind: ImapNodeKind = if SliceEqAsciiFold(tok, b"nil") {
-				.Nil
-			} else {
-				.Atom
-			}
-			_ = try AppendArenaNode(nodes, stack, ImapArenaNode{ kind: kind; start: start; end: i })
+			let isNil = i - start == 3 && (input[start] | 32u8) == 110u8 &&
+				(input[start + 1] | 32u8) == 105u8 && (input[start + 2] | 32u8) == 108u8
+			let kind: ImapNodeKind = if isNil { .Nil } else { .Atom }
+			_ = try PushArenaNode(nodes, var stackNode, var stackLast, sp, ImapArenaNode{ kind: kind; start: start; end: i })
 		}
 	}
 
-	if stack.Len() != 1 {
+	if sp != 1 {
 		return .Err(ImapError.New(.Protocol, "unclosed '(' in IMAP response"))
 	}
-	.Ok(ImapArena{ nodes: nodes; root: rootIdx; source: src })
+	.Ok(nodes)
+}
+
+/// Parses an IMAP s-expression byte sequence into a Flat Arena (`ImapArena`).
+/// Enforces `IMAP_MAX_DEPTH`, `IMAP_MAX_ARENA_NODES`, and `limits.maxLiteralBytes` prior to slicing.
+pub fun ParseSexprArena(input: Slice[U8], limits: ImapLimits) -> ImapArena ! ImapError {
+	let n = input.Len()
+	let nodeCap = if n < 64 {
+		16
+	} else if n < 1024 {
+		48
+	} else {
+		64
+	}
+	let nodes = try ParseSexprNodes(input, limits, nodeCap)
+	let src = List[U8].WithCapacity(n)
+	if n > 0 {
+		src.AppendSlice(input)
+	}
+	.Ok(ImapArena{ nodes: nodes; root: 0i32; source: src })
+}
+
+@Inline
+fun NodesChildAt(nodes: Slice[ImapArenaNode], parent: I32, index: I64) -> I32 {
+	if parent < 0 || index < 0 {
+		return -1i32
+	}
+	var cur = nodes[parent as I64].firstChild
+	var i: I64 = 0
+	for cur >= 0 {
+		if i == index {
+			return cur
+		}
+		cur = nodes[cur as I64].nextSibling
+		i += 1
+	}
+	-1i32
+}
+
+@Inline
+fun NodesNodeString(nodes: Slice[ImapArenaNode], source: Slice[U8], idx: I32) -> String {
+	let n = nodes[idx as I64]
+	match n.kind {
+		.Nil => ""
+		.Quoted => UnescapeQuotedBytes(source[n.start..n.end])
+		_ => String.FromBytes(source[n.start..n.end])
+	}
+}
+
+@Inline
+fun AppendArenaNodeUnescaped(sb: StringBuilder, node: ImapArenaNode, source: Slice[U8]) {
+	match node.kind {
+		.Nil => {}
+		.Quoted => {
+			let s = source[node.start..node.end]
+			let n = s.Len()
+			var segStart: I64 = 0
+			var i: I64 = 0
+			for i < n {
+				if s[i] == 92u8 && i + 1 < n {
+					if i > segStart {
+						sb.AppendSlice(s[segStart..i])
+					}
+					sb.AppendByte(s[i + 1])
+					i += 2
+					segStart = i
+				} else {
+					i += 1
+				}
+			}
+			if n > segStart {
+				sb.AppendSlice(s[segStart..n])
+			}
+		}
+		_ => sb.AppendSlice(source[node.start..node.end])
+	}
+}
+
+@Inline
+fun ArenaNodeIsNonEmpty(node: ImapArenaNode) -> Bool {
+	match node.kind {
+		.Nil => false
+		_ => node.end > node.start
+	}
 }
 
 /// Formats an RFC 3501 ENVELOPE address entry `(name adl mailbox host)` into `Name <mailbox@host>` or `mailbox@host`.
-fun FormatEnvelopeAddress(arena: ImapArena, addrIdx: I32) -> String {
-	let node = arena.nodes[addrIdx as I64]
+fun FormatEnvelopeAddressNodes(nodes: Slice[ImapArenaNode], source: Slice[U8], addrIdx: I32) -> String {
+	let node = nodes[addrIdx as I64]
 	match node.kind {
 		.List => {
 			if node.childCount < 4 {
 				return ""
 			}
-			let name = arena.NodeString(arena.ChildAt(addrIdx, 0))
-			let mailbox = arena.NodeString(arena.ChildAt(addrIdx, 2))
-			let host = arena.NodeString(arena.ChildAt(addrIdx, 3))
-			if mailbox.Len() == 0 && host.Len() == 0 {
-				return name
+			let c0 = node.firstChild
+			let c1 = nodes[c0 as I64].nextSibling
+			let c2 = nodes[c1 as I64].nextSibling
+			let c3 = nodes[c2 as I64].nextSibling
+			let nName = nodes[c0 as I64]
+			let nMb = nodes[c2 as I64]
+			let nHost = nodes[c3 as I64]
+			let hasName = ArenaNodeIsNonEmpty(nName)
+			let hasMb = ArenaNodeIsNonEmpty(nMb)
+			let hasHost = ArenaNodeIsNonEmpty(nHost)
+			if !hasMb && !hasHost {
+				return if hasName {
+					NodesNodeString(nodes, source, c0)
+				} else {
+					""
+				}
 			}
-			let addr = if host.Len() > 0 {
-				mailbox + "@" + host
+			if !hasName && !hasHost {
+				return NodesNodeString(nodes, source, c2)
+			}
+			let est = nName.end - nName.start + (nMb.end - nMb.start) + (nHost.end - nHost.start) + 4
+			let sb = StringBuilder.WithCapacity(est)
+			if hasName {
+				AppendArenaNodeUnescaped(sb, nName, source)
+				sb.Append(" <")
+				if hasMb {
+					AppendArenaNodeUnescaped(sb, nMb, source)
+				}
+				if hasHost {
+					sb.AppendByte(64u8)
+					AppendArenaNodeUnescaped(sb, nHost, source)
+				}
+				sb.AppendByte(62u8)
 			} else {
-				mailbox
+				if hasMb {
+					AppendArenaNodeUnescaped(sb, nMb, source)
+				}
+				sb.AppendByte(64u8)
+				AppendArenaNodeUnescaped(sb, nHost, source)
 			}
-			if name.Len() > 0 {
-				name + " <" + addr + ">"
-			} else {
-				addr
-			}
+			sb.Build()
 		}
 		_ => ""
 	}
@@ -404,9 +518,9 @@ fun ExtractHeaderFields(raw: Slice[U8]) -> HeaderFieldsPair {
 		if colon > 0 {
 			let key = TrimAsciiSlice(line[0..colon])
 			let val = TrimAsciiSlice(line[colon + 1..line.Len()])
-			if SliceEqAsciiFold(key, b"subject") && subject.Len() == 0 {
+			if key.Len() == 7 && SliceEqAsciiFold(key, b"subject") && subject.Len() == 0 {
 				subject = String.FromBytes(val)
-			} else if SliceEqAsciiFold(key, b"from") && from.Len() == 0 {
+			} else if key.Len() == 4 && SliceEqAsciiFold(key, b"from") && from.Len() == 0 {
 				from = String.FromBytes(val)
 			}
 		}
@@ -417,69 +531,75 @@ fun ExtractHeaderFields(raw: Slice[U8]) -> HeaderFieldsPair {
 
 /// Parses an untagged `FETCH` payload (with optional pre-assembled literal bytes) into `ImapMessageSummary`.
 pub fun ParseFetchSummaryFromBytes(seq: I64, payload: Slice[U8], limits: ImapLimits) -> ImapMessageSummary ! ImapError {
-	let arena = try ParseSexprArena(payload, limits)
-	// Find the outer FETCH attribute list `(UID ... ENVELOPE (...))` without allocating a child list.
-	var listIdx: I32 = -1
-	var curTop = if arena.root >= 0 {
-		arena.nodes[arena.root as I64].firstChild
+	let initCap = if payload.Len() > 1024 {
+		16
+	} else if payload.Len() >= 64 {
+		40
 	} else {
-		-1
+		16
 	}
+	let nodeList = try ParseSexprNodes(payload, limits, initCap)
+	let nodes = nodeList.AsSlice()
+	// Find the outer FETCH attribute list `(UID ... ENVELOPE (...))` directly on `nodes` (zero input copy).
+	var listIdx: I32 = -1i32
+	var curTop = nodes[0].firstChild
 	for curTop >= 0 {
-		match arena.nodes[curTop as I64].kind {
+		match nodes[curTop as I64].kind {
 			.List => {
 				listIdx = curTop
 				break
 			}
 			_ => {}
 		}
-		curTop = arena.nodes[curTop as I64].nextSibling
+		curTop = nodes[curTop as I64].nextSibling
 	}
 	var summary = ImapMessageSummary{ seq: seq }
 	if listIdx < 0 {
 		return .Ok(summary)
 	}
-	var curItem = arena.nodes[listIdx as I64].firstChild
+	var curItem = nodes[listIdx as I64].firstChild
 	for curItem >= 0 {
-		let valIdx = arena.nodes[curItem as I64].nextSibling
+		let itemNode = nodes[curItem as I64]
+		let valIdx = itemNode.nextSibling
 		if valIdx < 0 {
 			break
 		}
-		let keyBytes = arena.NodeBytes(curItem)
-		if SliceEqAsciiFold(keyBytes, b"uid") {
-			if let .Some(u) = ParseU64Digits(arena.NodeBytes(valIdx)) {
+		let valNode = nodes[valIdx as I64]
+		let keyBytes = payload[itemNode.start..itemNode.end]
+		let klen = keyBytes.Len()
+		if klen == 3 && SliceEqAsciiFold(keyBytes, b"uid") {
+			if let .Some(u) = ParseU64Digits(payload[valNode.start..valNode.end]) {
 				summary.uid = u
 			}
-		} else if SliceEqAsciiFold(keyBytes, b"rfc822.size") {
-			if let .Some(sz) = ParseI64Digits(arena.NodeBytes(valIdx)) {
+		} else if klen == 11 && SliceEqAsciiFold(keyBytes, b"rfc822.size") {
+			if let .Some(sz) = ParseI64Digits(payload[valNode.start..valNode.end]) {
 				summary.size = sz
 			}
-		} else if SliceEqAsciiFold(keyBytes, b"envelope") {
-			let envNode = arena.nodes[valIdx as I64]
-			match envNode.kind {
+		} else if klen == 8 && SliceEqAsciiFold(keyBytes, b"envelope") {
+			match valNode.kind {
 				.List => {
 					// RFC 3501 ENVELOPE: (date subject from sender reply-to to cc bcc in-reply-to message-id)
-					let subjIdx = arena.ChildAt(valIdx, 1)
+					let subjIdx = NodesChildAt(nodes, valIdx, 1)
 					if subjIdx >= 0 {
-						summary.subject = arena.NodeString(subjIdx)
-					}
-					let fromListIdx = arena.ChildAt(valIdx, 2)
-					if fromListIdx >= 0 {
-						match arena.nodes[fromListIdx as I64].kind {
-							.List => {
-								let firstAddr = arena.ChildAt(fromListIdx, 0)
-								if firstAddr >= 0 {
-									summary.from = FormatEnvelopeAddress(arena, firstAddr)
+						summary.subject = NodesNodeString(nodes, payload, subjIdx)
+						let fromListIdx = nodes[subjIdx as I64].nextSibling
+						if fromListIdx >= 0 {
+							let fromNode = nodes[fromListIdx as I64]
+							match fromNode.kind {
+								.List => {
+									if fromNode.firstChild >= 0 {
+										summary.from = FormatEnvelopeAddressNodes(nodes, payload, fromNode.firstChild)
+									}
 								}
+								_ => {}
 							}
-							_ => {}
 						}
 					}
 				}
 				_ => {}
 			}
-		} else if keyBytes.Len() >= 5 && SliceEqAsciiFold(keyBytes[0..5], b"body[") {
-			let hdr = ExtractHeaderFields(arena.NodeBytes(valIdx))
+		} else if klen >= 5 && SliceEqAsciiFold(keyBytes[0..5], b"body[") {
+			let hdr = ExtractHeaderFields(payload[valNode.start..valNode.end])
 			if summary.subject.Len() == 0 && hdr.subject.Len() > 0 {
 				summary.subject = hdr.subject
 			}
@@ -487,7 +607,7 @@ pub fun ParseFetchSummaryFromBytes(seq: I64, payload: Slice[U8], limits: ImapLim
 				summary.from = hdr.from
 			}
 		}
-		curItem = arena.nodes[valIdx as I64].nextSibling
+		curItem = valNode.nextSibling
 	}
 	.Ok(summary)
 }

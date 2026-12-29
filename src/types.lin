@@ -108,29 +108,30 @@ def ImapArena {
 
 /// Decodes backslash-escaped `\"` and `\\` inside an already-unquoted IMAP string slice.
 fun UnescapeQuotedBytes(src: Slice[U8]) -> String {
-	var hasEscape = false
+	let n = src.Len()
 	var i: I64 = 0
-	for i < src.Len() {
+	for i < n {
 		if src[i] == 92u8 {
-			hasEscape = true
 			break
 		}
 		i += 1
 	}
-	if !hasEscape {
+	if i == n {
 		return String.FromBytes(src)
 	}
-	let out = List[U8].WithCapacity(src.Len())
-	i = 0
-	for i < src.Len() {
+	let sb = StringBuilder.WithCapacity(n)
+	if i > 0 {
+		sb.AppendSlice(src[0..i])
+	}
+	for i < n {
 		let b = src[i]
-		if b == 92u8 && i + 1 < src.Len() {
-			out.Push(src[i + 1])
+		if b == 92u8 && i + 1 < n {
+			sb.AppendByte(src[i + 1])
 			i += 2
 		} else {
-			out.Push(b)
+			sb.AppendByte(b)
 			i += 1
 		}
 	}
-	String.FromBytes(out.AsSlice())
+	sb.Build()
 }

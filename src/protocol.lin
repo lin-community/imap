@@ -16,24 +16,44 @@ fun HasCtlOrNewline(bytes: Slice[U8]) -> Bool {
 	false
 }
 
-/// Validates an IMAP command tag per RFC 3501 (`tag = 1*<any ASTRING-CHAR except "+">`).
-pub fun ValidateTag(tag: String) -> Unit ! ImapError {
-	let bs = tag.Bytes()
-	if bs.Len() == 0 {
-		return .Err(ImapError.New(.InvalidInput, "IMAP tag must not be empty"))
+@Inline
+@NoGC
+fun IsValidTagByte(b: U8) -> Bool {
+	!(b <= 32u8 || b >= 127u8 || b == 43u8 || b == 40u8 || b == 41u8 || b == 123u8 || b == 37u8 ||
+		b == 42u8 || b == 34u8 || b == 92u8 || b == 93u8)
+}
+
+@Inline
+@NoGC
+fun CheckTagSlice(bs: Slice[U8]) -> I64 {
+	let n = bs.Len()
+	if n == 0 {
+		return -1
 	}
-	if bs.Len() > 64 {
-		return .Err(ImapError.New(.LimitExceeded, "IMAP tag exceeds 64 bytes"))
+	if n > 64 {
+		return -2
 	}
 	var i: I64 = 0
-	for i < bs.Len() {
-		let b = bs[i]
-		// Reject CTL, SP, '+', '(', ')', '{', '%', '*', '"', '\', ']', DEL
-		if b <= 32u8 || b >= 127u8 || b == 43u8 || b == 40u8 || b == 41u8 || b == 123u8 ||
-				b == 37u8 || b == 42u8 || b == 34u8 || b == 92u8 || b == 93u8 {
-			return .Err(ImapError.New(.InvalidInput, "IMAP tag contains invalid character"))
+	for i < n {
+		if !IsValidTagByte(bs[i]) {
+			return -3
 		}
 		i += 1
+	}
+	0
+}
+
+/// Validates an IMAP command tag per RFC 3501 (`tag = 1*<any ASTRING-CHAR except "+">`).
+pub fun ValidateTag(tag: String) -> Unit ! ImapError {
+	let rc = CheckTagSlice(tag.Bytes())
+	if rc == -1 {
+		return .Err(ImapError.New(.InvalidInput, "IMAP tag must not be empty"))
+	}
+	if rc == -2 {
+		return .Err(ImapError.New(.LimitExceeded, "IMAP tag exceeds 64 bytes"))
+	}
+	if rc < 0 {
+		return .Err(ImapError.New(.InvalidInput, "IMAP tag contains invalid character"))
 	}
 	.Ok(.())
 }
@@ -119,9 +139,73 @@ fun AppendQuoted(sb: StringBuilder, val: String) {
 
 /// Formats `<tag> SELECT "<mailbox>"\r\n`, rejecting invalid tags and CRLF/CTL injection.
 pub fun FormatSelectCmd(tag: String, mailbox: String) -> String ! ImapError {
-	try ValidateTag(tag)
-	try ValidateCleanText("mailbox", mailbox, false)
-	let sb = StringBuilder.WithCapacity(tag.Len() + mailbox.Len() + 14)
+	let tagBs = tag.Bytes()
+	let trc = CheckTagSlice(tagBs)
+	if trc != 0 {
+		try ValidateTag(tag)
+	}
+	let mbBs = mailbox.Bytes()
+	let mbLen = mbBs.Len()
+	if mbLen == 0 {
+		return .Err(ImapError.New(.InvalidInput, "mailbox must not be empty"))
+	}
+	var extraEscapes: I64 = 0
+	var i: I64 = 0
+	for i < mbLen {
+		let b = mbBs[i]
+		if b < 32u8 || b == 127u8 {
+			return .Err(ImapError.New(.InvalidInput, "mailbox contains forbidden control or CRLF characters"))
+		}
+		if b == 34u8 || b == 92u8 {
+			extraEscapes += 1
+		}
+		i += 1
+	}
+	let totalLen = tagBs.Len() + 12 + mbLen + extraEscapes
+	if totalLen <= 128 {
+		var buf = Array[U8, 128].Zero()
+		var pos: I64 = 0
+		i = 0
+		for i < tagBs.Len() {
+			buf[pos] = tagBs[i]
+			pos += 1
+			i += 1
+		}
+		buf[pos] = 32u8
+		buf[pos + 1] = 83u8
+		buf[pos + 2] = 69u8
+		buf[pos + 3] = 76u8
+		buf[pos + 4] = 69u8
+		buf[pos + 5] = 67u8
+		buf[pos + 6] = 84u8
+		buf[pos + 7] = 32u8
+		buf[pos + 8] = 34u8
+		pos += 9
+		i = 0
+		if extraEscapes == 0 {
+			for i < mbLen {
+				buf[pos] = mbBs[i]
+				pos += 1
+				i += 1
+			}
+		} else {
+			for i < mbLen {
+				let b = mbBs[i]
+				if b == 34u8 || b == 92u8 {
+					buf[pos] = 92u8
+					pos += 1
+				}
+				buf[pos] = b
+				pos += 1
+				i += 1
+			}
+		}
+		buf[pos] = 34u8
+		buf[pos + 1] = 13u8
+		buf[pos + 2] = 10u8
+		return .Ok(String.FromBytes(buf.AsSlice()[0..pos + 3]))
+	}
+	let sb = StringBuilder.WithCapacity(totalLen)
 	sb.Append(tag)
 	sb.Append(" SELECT ")
 	AppendQuoted(sb, mailbox)
@@ -214,11 +298,11 @@ pub fun FormatLogoutCmd(tag: String) -> String ! ImapError {
 /// literal length checks (`{N}` -> `.LimitExceeded`). Accepts trailing `\r\n` or `\n`.
 pub fun ParseResponseLine(line: String, limits: ImapLimits) -> ImapResponse ! ImapError {
 	try limits.Validate()
-	var bs = line.Bytes()
-	var end = bs.Len()
-	if end > 0 && bs[end - 1] == 10u8 {
+	let full = line.Bytes()
+	var end = full.Len()
+	if end > 0 && full[end - 1] == 10u8 {
 		end -= 1
-		if end > 0 && bs[end - 1] == 13u8 {
+		if end > 0 && full[end - 1] == 13u8 {
 			end -= 1
 		}
 	}
@@ -228,80 +312,88 @@ pub fun ParseResponseLine(line: String, limits: ImapLimits) -> ImapResponse ! Im
 			"IMAP response line length " + end.ToString() + " exceeds limit " + limits.maxLineBytes.ToString(),
 		))
 	}
-	bs = bs[0..end]
+	if end == 0 {
+		return .Err(ImapError.New(.Protocol, "empty IMAP response line"))
+	}
+	let bs = full[0..end]
+	// Single-pass check for embedded CR/LF/NUL while locating the first two ASCII spaces.
+	var sp1: I64 = -1
+	var sp2: I64 = -1
 	var i: I64 = 0
-	for i < bs.Len() {
+	for i < end {
 		let c = bs[i]
 		if c == 13u8 || c == 10u8 || c == 0u8 {
 			return .Err(ImapError.New(.Protocol, "embedded CR/LF/NUL inside IMAP response line"))
 		}
+		if c == 32u8 {
+			if sp1 < 0 {
+				sp1 = i
+			} else if sp2 < 0 {
+				sp2 = i
+			}
+		}
 		i += 1
 	}
-	if bs.Len() == 0 {
-		return .Err(ImapError.New(.Protocol, "empty IMAP response line"))
-	}
 	// Pre-allocation literal length check (e.g. `{999999999}` rejected immediately).
-	_ = try ParseTrailingLiteralSize(bs, limits)
+	if bs[end - 1] == 125u8 {
+		_ = try ParseTrailingLiteralSize(bs, limits)
+	}
 
-	if bs[0] == 43u8 { // '+' continuation
-		if bs.Len() == 1 {
+	let b0 = bs[0]
+	if b0 == 43u8 { // '+' continuation
+		if end == 1 {
 			return .Ok(.Continuation(""))
 		}
 		if bs[1] == 32u8 {
-			return .Ok(.Continuation(String.FromBytes(bs[2..bs.Len()])))
+			return .Ok(.Continuation(line.Slice(2, end)))
 		}
 		return .Err(ImapError.New(.Protocol, "malformed IMAP continuation line"))
 	}
-	if bs[0] == 42u8 { // '*' untagged
-		if bs.Len() == 1 || bs[1] != 32u8 {
+	if b0 == 42u8 { // '*' untagged
+		if end == 1 || bs[1] != 32u8 {
 			return .Err(ImapError.New(.Protocol, "malformed IMAP untagged line"))
 		}
-		return .Ok(.Untagged(String.FromBytes(bs[2..bs.Len()])))
+		return .Ok(.Untagged(line.Slice(2, end)))
 	}
 
-	// Tagged response: `<tag> OK|NO|BAD [text]`
-	var sp1: I64 = -1
-	i = 0
-	for i < bs.Len() {
-		if bs[i] == 32u8 {
-			sp1 = i
-			break
-		}
-		i += 1
-	}
+	// Tagged response: `<tag> OK|NO|BAD [text]` — zero-copy slices directly from `line`.
 	if sp1 <= 0 {
 		return .Err(ImapError.New(.Protocol, "missing status token in IMAP tagged response"))
 	}
-	let tagSlice = bs[0..sp1]
-	let tag = String.FromBytes(tagSlice)
-	try ValidateTag(tag)
-	let afterTag = bs[sp1 + 1..bs.Len()]
-	var sp2: I64 = -1
-	i = 0
-	for i < afterTag.Len() {
-		if afterTag[i] == 32u8 {
-			sp2 = i
-			break
-		}
-		i += 1
+	let tagRc = CheckTagSlice(bs[0..sp1])
+	if tagRc == -2 {
+		return .Err(ImapError.New(.LimitExceeded, "IMAP tag exceeds 64 bytes"))
 	}
-	let statusSlice = if sp2 < 0 { afterTag } else { afterTag[0..sp2] }
-	let textSlice = if sp2 < 0 {
-		afterTag[afterTag.Len()..afterTag.Len()]
+	if tagRc < 0 {
+		return .Err(ImapError.New(.InvalidInput, "IMAP tag contains invalid character"))
+	}
+	let statusStart = sp1 + 1
+	let statusEnd = if sp2 < 0 { end } else { sp2 }
+	let statusLen = statusEnd - statusStart
+	let tag = line.Slice(0, sp1)
+	let text = if sp2 < 0 {
+		""
 	} else {
-		afterTag[sp2 + 1..afterTag.Len()]
+		line.Slice(sp2 + 1, end)
 	}
-	let text = String.FromBytes(textSlice)
-	if SliceEqAsciiFold(statusSlice, b"ok") {
-		return .Ok(.TaggedOk(tag, text))
+	if statusLen == 2 {
+		let s0 = bs[statusStart] | 32u8
+		let s1 = bs[statusStart + 1] | 32u8
+		if s0 == 111u8 && s1 == 107u8 { // "ok"
+			return .Ok(.TaggedOk(tag, text))
+		}
+		if s0 == 110u8 && s1 == 111u8 { // "no"
+			return .Ok(.TaggedNo(tag, text))
+		}
+	} else if statusLen == 3 {
+		let s0 = bs[statusStart] | 32u8
+		let s1 = bs[statusStart + 1] | 32u8
+		let s2 = bs[statusStart + 2] | 32u8
+		if s0 == 98u8 && s1 == 97u8 && s2 == 100u8 { // "bad"
+			return .Ok(.TaggedBad(tag, text))
+		}
 	}
-	if SliceEqAsciiFold(statusSlice, b"no") {
-		return .Ok(.TaggedNo(tag, text))
-	}
-	if SliceEqAsciiFold(statusSlice, b"bad") {
-		return .Ok(.TaggedBad(tag, text))
-	}
-	.Err(ImapError.New(.Protocol, "unknown IMAP tagged status: " + String.FromBytes(statusSlice)))
+	.Err(ImapError.New(.Protocol, "unknown IMAP tagged status: " + line.Slice(statusStart, statusEnd)))
 }
 
 /// Extracts `MailboxStatus` from the untagged lines collected during `SELECT`.
@@ -370,12 +462,20 @@ pub fun ParseListResponseLine(untaggedPayload: String, limits: ImapLimits) -> ?S
 	if bs.Len() < 5 || !SliceEqAsciiFold(bs[0..5], b"list ") {
 		return .Ok(.None)
 	}
-	let arena = try ParseSexprArena(bs[5..bs.Len()], limits)
-	let kids = arena.Children(arena.root)
-	if kids.Len() < 3 {
+	let body = bs[5..bs.Len()]
+	let nodeList = try ParseSexprNodes(body, limits, 16)
+	let nodes = nodeList.AsSlice()
+	let root = nodes[0]
+	if root.childCount < 3 {
 		return .Err(ImapError.New(.Protocol, "malformed IMAP LIST response"))
 	}
-	.Ok(.Some(arena.NodeString(kids[kids.Len() - 1])))
+	var cur = root.firstChild
+	var last = cur
+	for cur >= 0 {
+		last = cur
+		cur = nodes[cur as I64].nextSibling
+	}
+	.Ok(.Some(NodesNodeString(nodes, body, last)))
 }
 
 /// Parses an untagged `SEARCH 1 2 5` payload into message sequence numbers.

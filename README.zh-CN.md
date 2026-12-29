@@ -26,7 +26,7 @@
 
 ```toml
 [dependencies]
-"lin-community/imap" = "0.1.2"
+"lin-community/imap" = "0.1.4"
 ```
 
 ## 快速上手
@@ -68,16 +68,16 @@ try cli.Logout()
 
 ## 性能基线
 
-基于 `Lin 0.20.2`（`aarch64-macos`，`lin bench . --samples 5 --time 200ms`）实测：
+在 Apple Silicon (`aarch64-macos`) 上使用 `Lin 0.22.0-rc.1`（`lin bench . --samples 5 --time 200ms`）实测：
 
-| 基准测试 | Median | Mean | 吞吐 | B/op | allocs/op |
+| 基准测试 | `0.1.3` | `0.1.4` | 加速比 | 吞吐（`0.1.4`） | 内存 / 分配（`0.1.4`） |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchParseTaggedOk` | 2.2 us | 2.2 us | - | 44 B | 2 |
-| `BenchParseFetchEnvelope` | 42.3 us | 40.6 us | - | 3.2 KB | 25 |
-| `BenchParseLiteral16KB` | 32.3 us | 34.8 us | 483.3 MB/s | 32.8 KB | 14 |
-| `BenchFormatSelectCmd` | 3.5 us | 3.6 us | - | 108 B | 3 |
+| `BenchParseTaggedOk` | `302.9 ns`（`45 B / 2a`） | `117.9 ns` | **2.57x** | - | `0 B / 0a` |
+| `BenchFormatSelectCmd` | `360.7 ns`（`88 B / 2a`） | `142.7 ns` | **2.53x** | - | `36 B / 1a` |
+| `BenchParseLiteral16KB` | `3.2 us`（`4.79 GB/s`，`19.0 KB / 8a`） | `1.3 us` | **2.46x** | `11.76 GB/s` | `737 B / 4a`（堆占用降低 `26.4x`） |
+| `BenchParseFetchEnvelope` | `4.1 us`（`2.7 KB / 16a`） | `2.8 us` | **1.46x** | - | `2.1 KB / 5a`（分配次数减少 `3.2x`） |
 
-说明：`BenchParseLiteral16KB` 当前会将输入切片拷贝进 `ImapArena.source` 以在零 `unsafe` 前提下保持 Arena 自包含所有权（因此单次分配约为载荷的 2 倍）。
+说明：`ParseFetchSummaryFromBytes` 基于 65 帧栈数组直接对输入 `Slice[U8]` 解析，无需拷贝 16 KiB 字面量载荷；`ParseSexprArena` 仍保留自包含的 `ImapArena.source` 拷贝且全程零 `unsafe`。
 
 ## 已知限制（Known Limitations）
 

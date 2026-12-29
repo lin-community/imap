@@ -26,7 +26,7 @@ Add to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/imap" = "0.1.2"
+"lin-community/imap" = "0.1.4"
 ```
 
 ## Quick Start
@@ -68,16 +68,16 @@ Use `ImapClient.ConnectTlsWithConfig(host, port, limits, serverName, rootCaPem)`
 
 ## Performance Baselines
 
-Measured on `Lin 0.20.2` (`aarch64-macos`, `lin bench . --samples 5 --time 200ms`):
+Measured on Apple Silicon (`aarch64-macos`) with `Lin 0.22.0-rc.1` (`lin bench . --samples 5 --time 200ms`):
 
-| Benchmark | Median | Mean | Throughput | B/op | allocs/op |
+| Benchmark | `0.1.3` | `0.1.4` | Speedup | Throughput (`0.1.4`) | B/op / allocs (`0.1.4`) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchParseTaggedOk` | 2.2 us | 2.2 us | - | 44 B | 2 |
-| `BenchParseFetchEnvelope` | 42.3 us | 40.6 us | - | 3.2 KB | 25 |
-| `BenchParseLiteral16KB` | 32.3 us | 34.8 us | 483.3 MB/s | 32.8 KB | 14 |
-| `BenchFormatSelectCmd` | 3.5 us | 3.6 us | - | 108 B | 3 |
+| `BenchParseTaggedOk` | `302.9 ns` (`45 B / 2a`) | `117.9 ns` | **2.57x** | - | `0 B / 0a` |
+| `BenchFormatSelectCmd` | `360.7 ns` (`88 B / 2a`) | `142.7 ns` | **2.53x** | - | `36 B / 1a` |
+| `BenchParseLiteral16KB` | `3.2 us` (`4.79 GB/s`, `19.0 KB / 8a`) | `1.3 us` | **2.46x** | `11.76 GB/s` | `737 B / 4a` (`26.4x` less heap) |
+| `BenchParseFetchEnvelope` | `4.1 us` (`2.7 KB / 16a`) | `2.8 us` | **1.46x** | - | `2.1 KB / 5a` (`3.2x` fewer allocs) |
 
-`BenchParseLiteral16KB` currently clones the raw input slice into `ImapArena.source` (so total allocation is ~2× payload size) to keep ownership self-contained with zero `unsafe`.
+`ParseFetchSummaryFromBytes` parses directly over the input `Slice[U8]` using a fixed 65-frame stack array without cloning literal payloads, while `ParseSexprArena` retains a self-contained owned `ImapArena.source` copy with zero `unsafe`.
 
 ## Known Limitations
 
