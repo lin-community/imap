@@ -1,6 +1,8 @@
 # imap
 
-面向 [Lin](https://github.com/linlang-dev/lin) `>=0.20.0` 的纯 Lin **IMAP4rev1/rev2** 客户端（`RFC 3501` / `RFC 9051`）：包含 **Sans-IO 扁平 Arena** 响应/字面量解析器，以及基于 `lin-community/tls`（`>=0.2.1`）的强校验 **TLS 1.3** IMAPS/STARTTLS 传输层。非测试源码零 `std.ffi`、`@Extern`、`@Link` 与 `unsafe`（`[pure]`）。
+[English](README.md) | 简体中文
+
+面向 [Lin](https://github.com/linlang-dev/lin) `>=0.22.0` 的纯 Lin **IMAP4rev1/rev2** 客户端（`RFC 3501` / `RFC 9051`）：包含 **Sans-IO 扁平 Arena** 响应/字面量解析器、RFC 2177 `IDLE` 状态机、有界 MIME/RFC 2047 解码器，以及基于 `lin-community/tls`（`>=0.5.0`）的强校验 **TLS 1.3** IMAPS/STARTTLS 传输层。非测试源码零 `std.ffi`、`@Extern`、`@Link` 与 `unsafe`（`[pure]`）。
 
 ## 核心特性
 
@@ -10,6 +12,9 @@
   - **扁平 Arena（`ImapArena`）**：全部节点通过 `I32` 索引连接（零自递归值枚举），安全解析 `LIST` 与 `FETCH` / `ENVELOPE` 嵌套列表（硬顶 `IMAP_MAX_DEPTH = 64`、`IMAP_MAX_ARENA_NODES = 16384`）。
   - **分配前字面量长度防线**：伪造超大 `{999999999}` 或溢出字面量长度在分配任何缓冲前即返回 `.LimitExceeded`。
   - 严格拦截 tag、用户名、密码、邮箱名、搜索条件、flags 与 store 模式中的 CRLF / NUL / 控制字符注入。
+- **RFC 2177 `IDLE` 与有界 MIME / RFC 2047 解码器**（`src/idle_mime.lin`，纯 Sans-IO）：
+  - `IdleSession` 状态机（`IdleState`：`Ready`、`AwaitingContinuation`、`Idling`、`DonePending`、`Finished`；`IdleEvent`：`Exists`、`Expunge`、`Recent`、`Fetch`、`Bye`、`Other`），提供 `StartCommand`、`DoneCommand` 与 `FeedLine`。
+  - 有界 `multipart/*` 解析器（`ParseMimeMessage` 配合 `MimeLimits`）、`DecodeBase64Mime`、`DecodeQuotedPrintable`、`DecodeRfc2047Header` 与 `SanitizeAttachmentFilename`。
 - **目标门控 TLS 1.3 客户端**（`@file:When(BuildTarget.HAS_NET)`：`src/transport.lin`、`src/client.lin`）：
   - 提供 `ConnectTls` / `ConnectTlsWithConfig`（隐式 IMAPS）与 `ConnectStartTls` / `ConnectStartTlsWithConfig`（显式 `STARTTLS` 升级并清空明文预读缓冲）。
   - 强制 `insecureSkipVerify = false`，握手失败绝不回退明文。
@@ -21,7 +26,7 @@
 
 ```toml
 [dependencies]
-"lin-community/imap" = ">=0.1.0"
+"lin-community/imap" = "0.1.2"
 ```
 
 ## 快速上手
@@ -76,9 +81,8 @@ try cli.Logout()
 
 ## 已知限制（Known Limitations）
 
-- 不包含 IMAP `IDLE` 推送长连接与服务端实现。
-- 不做 MIME 多段附件深层解码与 RFC 2047 邮件头解码；`FetchSummary` 仅从 `ENVELOPE` 或字面量 `BODY[HEADER.FIELDS (SUBJECT FROM)]` 提取 `UID`、`RFC822.SIZE`、`subject` 与 `from`。
-- 依赖 `lin-community/tls`（`>=0.2.1`），仅支持 **TLS 1.3**（不支持旧版 TLS 1.2 服务端）；Windows 下系统证书库非 PEM 文件，需显式传入导出的 CA PEM。
+- 不包含 IMAP 服务端实现或自动后台 `IDLE` 套接字循环（可通过 `IdleSession` 驱动 RFC 2177 状态流转）。
+- 依赖 `lin-community/tls`（`>=0.5.0`），仅支持 **TLS 1.3**（不支持旧版 TLS 1.2 服务端）；Windows 下系统证书库非 PEM 文件，需显式传入导出的 CA PEM。
 
 ## 许可证
 
