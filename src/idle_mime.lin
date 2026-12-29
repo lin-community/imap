@@ -1,0 +1,577 @@
+//! Pure Sans-IO RFC 2177 IMAP `IDLE` push state machine and bounded MIME
+//! body/attachment decoder (`multipart/*`, `base64`, `quoted-printable`,
+//! RFC 2047 encoded-words, and safe `Content-Disposition` filenames).
+
+import std.strings
+
+/// Lifecycle state of an RFC 2177 `IDLE` command exchange.
+pub enum IdleState {
+	Ready
+	AwaitingContinuation
+	Idling
+	DonePending
+	Finished
+}
+
+def IdleState: Eq, ToString {
+	pub fun Eq(self, other: IdleState) -> Bool {
+		self.ToString() == other.ToString()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Ready => "ready"
+			.AwaitingContinuation => "awaiting_continuation"
+			.Idling => "idling"
+			.DonePending => "done_pending"
+			.Finished => "finished"
+		}
+	}
+}
+
+/// Push event parsed from an untagged IMAP line during `IDLE`.
+pub enum IdleEvent {
+	Exists(I64)
+	Expunge(I64)
+	Recent(I64)
+	Fetch(I64, String)
+	Bye(String)
+	Other(String)
+}
+
+/// Pure Sans-IO state machine for RFC 2177 IMAP `IDLE`.
+pub struct IdleSession {
+	tag: String
+	state: IdleState
+}
+
+fun StripCrlf(line: String) -> String {
+	var end = line.Len()
+	for end > 0 && (line.ByteAt(end - 1) == b'\n' || line.ByteAt(end - 1) == b'\r') {
+		end -= 1
+	}
+	if end == line.Len() {
+		line
+	} else {
+		line.Slice(0, end)
+	}
+}
+
+fun ParseLeadingUint(s: String) -> ?I64 {
+	let t = s.Trim()
+	if t.Len() == 0 {
+		return .None
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < t.Len() {
+		let b = t.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		let d = (b - b'0') as I64
+		if acc > (9223372036854775807 - d) / 10 {
+			return .None
+		}
+		acc = acc * 10 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+def IdleSession {
+	/// Creates a new `IDLE` state machine correlated to command `tag` (e.g. `"A7"`).
+	pub fun New(tag: String) -> IdleSession ! ImapError {
+		let t = tag.Trim()
+		if t.Len() == 0 || t.Contains(" ") || t.Contains("\r") || t.Contains("\n") {
+			return .Err(ImapError.New(.InvalidInput, "invalid IMAP IDLE tag"))
+		}
+		.Ok(IdleSession{ tag: t; state: .Ready })
+	}
+
+	/// Returns the current `IDLE` state.
+	pub fun State(self) -> IdleState {
+		self.state
+	}
+
+	/// Returns `true` once the tagged `OK`/`NO`/`BAD` terminator has been received.
+	pub fun IsFinished(self) -> Bool {
+		self.state == .Finished
+	}
+
+	/// Formats `<tag> IDLE\r\n` and transitions `Ready -> AwaitingContinuation`.
+	pub fun StartCommand(var self) -> String ! ImapError {
+		if self.state != .Ready {
+			return .Err(ImapError.New(.Protocol, "IDLE StartCommand requires Ready state"))
+		}
+		self.state = .AwaitingContinuation
+		.Ok(self.tag + " IDLE\r\n")
+	}
+
+	/// Formats `DONE\r\n` and transitions `Idling -> DonePending`.
+	pub fun DoneCommand(var self) -> String ! ImapError {
+		if self.state != .Idling {
+			return .Err(ImapError.New(.Protocol, "IDLE DoneCommand requires Idling state"))
+		}
+		self.state = .DonePending
+		.Ok("DONE\r\n")
+	}
+
+	/// Feeds one server response line into the `IDLE` state machine.
+	/// Returns `.Some(event)` for untagged mailbox notifications, `.None` for continuation/completion.
+	pub fun FeedLine(var self, rawLine: String) -> ?IdleEvent ! ImapError {
+		let line = StripCrlf(rawLine)
+		if self.state == .Ready || self.state == .Finished {
+			return .Err(ImapError.New(.Protocol, "unexpected IDLE line in state " + self.state.ToString()))
+		}
+		if line.StartsWith("+") {
+			if self.state != .AwaitingContinuation {
+				return .Err(ImapError.New(.Protocol, "unexpected continuation line during IDLE"))
+			}
+			self.state = .Idling
+			return .Ok(.None)
+		}
+		if line.StartsWith("* ") {
+			let rest = line.Slice(2, line.Len()).Trim()
+			if rest.ToAsciiUpper().StartsWith("BYE") {
+				self.state = .Finished
+				return .Ok(.Some(.Bye(rest)))
+			}
+			if let .Some(sp) = rest.IndexOf(" ") {
+				let head = rest.Slice(0, sp)
+				let tail = rest.Slice(sp + 1, rest.Len()).Trim()
+				let upperTail = tail.ToAsciiUpper()
+				if let .Some(num) = ParseLeadingUint(head) {
+					if upperTail == "EXISTS" {
+						return .Ok(.Some(.Exists(num)))
+					}
+					if upperTail == "EXPUNGE" {
+						return .Ok(.Some(.Expunge(num)))
+					}
+					if upperTail == "RECENT" {
+						return .Ok(.Some(.Recent(num)))
+					}
+					if upperTail.StartsWith("FETCH ") {
+						return .Ok(.Some(.Fetch(num, tail.Slice(6, tail.Len()).Trim())))
+					}
+				}
+			}
+			return .Ok(.Some(.Other(rest)))
+		}
+		if line.StartsWith(self.tag + " ") {
+			let rest = line.Slice(self.tag.Len() + 1, line.Len()).Trim()
+			let upper = rest.ToAsciiUpper()
+			self.state = .Finished
+			if upper == "OK" || upper.StartsWith("OK ") {
+				return .Ok(.None)
+			}
+			if upper == "NO" || upper.StartsWith("NO ") {
+				return .Err(ImapError.New(.Protocol, "IDLE rejected: " + rest))
+			}
+			if upper == "BAD" || upper.StartsWith("BAD ") {
+				return .Err(ImapError.New(.Protocol, "IDLE bad command: " + rest))
+			}
+			return .Err(ImapError.New(.Protocol, "unexpected tagged IDLE response: " + rest))
+		}
+		.Err(ImapError.New(.Protocol, "unrecognized line during IDLE: " + line))
+	}
+}
+
+/// Resource limits enforced by the pure-Lin MIME body & attachment decoder.
+pub struct MimeLimits {
+	pub maxDepth: I64 = 8
+	pub maxParts: I64 = 64
+	pub maxDecodedBytes: I64 = 16_777_216
+}
+
+/// One decoded MIME body part or attachment.
+pub struct MimePart {
+	pub contentType: String
+	pub charset: String
+	pub encoding: String
+	pub filename: String
+	pub isAttachment: Bool
+	pub body: List[U8]
+}
+
+/// Sanitizes an untrusted attachment filename (strips paths, controls, traversal, caps at 128 bytes).
+pub fun SanitizeAttachmentFilename(raw: String) -> String {
+	let n = raw.Len()
+	var start: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = raw.ByteAt(i)
+		if b == b'/' || b == b'\\' {
+			start = i + 1
+		}
+		i += 1
+	}
+	let sb = StringBuilder.WithCapacity(n - start)
+	i = start
+	for i < n && sb.Len() < 128 {
+		let b = raw.ByteAt(i)
+		if b >= 0x20u8 && b != 0x7fu8 && b != b'"' && b != b':' {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	let cleaned = sb.Build().Trim()
+	if cleaned.Len() == 0 || cleaned == "." || cleaned == ".." {
+		return "attachment"
+	}
+	cleaned
+}
+
+fun B64ValMime(b: U8) -> I64 {
+	if b >= b'A' && b <= b'Z' {
+		return (b - b'A') as I64
+	}
+	if b >= b'a' && b <= b'z' {
+		return (b - b'a' + 26u8) as I64
+	}
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0' + 52u8) as I64
+	}
+	if b == b'+' {
+		return 62
+	}
+	if b == b'/' {
+		return 63
+	}
+	-1
+}
+
+/// Decodes MIME base64 (ignoring ASCII whitespace) with strict `maxBytes` bomb protection.
+pub fun DecodeBase64Mime(src: String, maxBytes: I64) -> List[U8] ! ImapError {
+	if maxBytes < 0 {
+		return .Err(ImapError.New(.InvalidInput, "maxBytes must be >= 0"))
+	}
+	let clean: List[U8] = []
+	for b in src.Bytes() {
+		if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' {
+			clean.Push(b)
+		}
+	}
+	let n = clean.Len()
+	if n == 0 {
+		return .Ok([])
+	}
+	if n % 4 != 0 {
+		return .Err(ImapError.New(.Protocol, "invalid MIME base64 length"))
+	}
+	let estOut = n / 4 * 3
+	let out = List[U8].WithCapacity(if estOut > maxBytes { maxBytes } else { estOut })
+	var i: I64 = 0
+	for i < n {
+		let c0 = clean[i]
+		let c1 = clean[i + 1]
+		let c2 = clean[i + 2]
+		let c3 = clean[i + 3]
+		let v0 = B64ValMime(c0)
+		let v1 = B64ValMime(c1)
+		if v0 < 0 || v1 < 0 {
+			return .Err(ImapError.New(.Protocol, "invalid MIME base64 character"))
+		}
+		if out.Len() >= maxBytes {
+			return .Err(ImapError.New(.LimitExceeded, "decoded base64 exceeds maxDecodedBytes"))
+		}
+		out.Push(((v0 << 2) | (v1 >> 4)) as U8)
+		if c2 == b'=' {
+			if c3 != b'=' || i + 4 != n {
+				return .Err(ImapError.New(.Protocol, "invalid MIME base64 padding"))
+			}
+			break
+		}
+		let v2 = B64ValMime(c2)
+		if v2 < 0 {
+			return .Err(ImapError.New(.Protocol, "invalid MIME base64 character"))
+		}
+		if out.Len() >= maxBytes {
+			return .Err(ImapError.New(.LimitExceeded, "decoded base64 exceeds maxDecodedBytes"))
+		}
+		out.Push((((v1 & 0x0F) << 4) | (v2 >> 2)) as U8)
+		if c3 == b'=' {
+			if i + 4 != n {
+				return .Err(ImapError.New(.Protocol, "invalid MIME base64 padding"))
+			}
+			break
+		}
+		let v3 = B64ValMime(c3)
+		if v3 < 0 {
+			return .Err(ImapError.New(.Protocol, "invalid MIME base64 character"))
+		}
+		if out.Len() >= maxBytes {
+			return .Err(ImapError.New(.LimitExceeded, "decoded base64 exceeds maxDecodedBytes"))
+		}
+		out.Push((((v2 & 0x03) << 6) | v3) as U8)
+		i += 4
+	}
+	.Ok(out)
+}
+
+fun HexDigitVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return (b - b'a' + 10u8) as I64
+	}
+	if b >= b'A' && b <= b'F' {
+		return (b - b'A' + 10u8) as I64
+	}
+	-1
+}
+
+/// Decodes MIME `quoted-printable` content (soft line breaks & `=XX`) capped at `maxBytes`.
+pub fun DecodeQuotedPrintable(src: String, maxBytes: I64) -> List[U8] ! ImapError {
+	if maxBytes < 0 {
+		return .Err(ImapError.New(.InvalidInput, "maxBytes must be >= 0"))
+	}
+	let bytes = src.Bytes()
+	let n = bytes.Len()
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b == b'=' {
+			if i + 1 < n && bytes[i + 1] == b'\n' {
+				i += 2
+				continue
+			}
+			if i + 2 < n && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
+				i += 3
+				continue
+			}
+			if n - i >= 3 {
+				let hi = HexDigitVal(bytes[i + 1])
+				let lo = HexDigitVal(bytes[i + 2])
+				if hi >= 0 && lo >= 0 {
+					if out.Len() >= maxBytes {
+						return .Err(ImapError.New(.LimitExceeded, "decoded quoted-printable exceeds maxDecodedBytes"))
+					}
+					out.Push(((hi << 4) | lo) as U8)
+					i += 3
+					continue
+				}
+			}
+		}
+		if out.Len() >= maxBytes {
+			return .Err(ImapError.New(.LimitExceeded, "decoded quoted-printable exceeds maxDecodedBytes"))
+		}
+		out.Push(b)
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Decodes RFC 2047 encoded-words (`=?UTF-8?B?...?=` and `=?UTF-8?Q?...?=`) in MIME headers.
+pub fun DecodeRfc2047Header(raw: String, maxBytes: I64) -> String ! ImapError {
+	if maxBytes < 0 {
+		return .Err(ImapError.New(.InvalidInput, "maxBytes must be >= 0"))
+	}
+	if raw.IndexOf("=?") == .None {
+		return .Ok(raw)
+	}
+	let out = List[U8].WithCapacity(raw.Len())
+	let n = raw.Len()
+	var i: I64 = 0
+	for i < n {
+		if n - i >= 8 && raw.ByteAt(i) == b'=' && raw.ByteAt(i + 1) == b'?' {
+			let q1 = raw.Slice(i + 2, n).IndexOf("?") ?? -1
+			if q1 > 0 {
+				let encStart = i + 2 + q1 + 1
+				if n - encStart >= 4 && raw.ByteAt(encStart + 1) == b'?' {
+					let encByte = raw.ByteAt(encStart)
+					let payStart = encStart + 2
+					let endRel = raw.Slice(payStart, n).IndexOf("?=") ?? -1
+					if endRel >= 0 {
+						let payload = raw.Slice(payStart, payStart + endRel)
+						let rem = maxBytes - out.Len()
+						if rem < 0 {
+							return .Err(ImapError.New(.LimitExceeded, "RFC 2047 header exceeds maxBytes"))
+						}
+						if encByte == b'B' || encByte == b'b' {
+							let dec = try DecodeBase64Mime(payload, rem)
+							out.AppendSlice(dec.AsSlice())
+							i = payStart + endRel + 2
+							continue
+						}
+						if encByte == b'Q' || encByte == b'q' {
+							let qFixed = StringBuilder.WithCapacity(payload.Len())
+							for b in payload.Bytes() {
+								qFixed.AppendByte(if b == b'_' { b' ' } else { b })
+							}
+							let dec = try DecodeQuotedPrintable(qFixed.Build(), rem)
+							out.AppendSlice(dec.AsSlice())
+							i = payStart + endRel + 2
+							continue
+						}
+					}
+				}
+			}
+		}
+		if out.Len() >= maxBytes {
+			return .Err(ImapError.New(.LimitExceeded, "RFC 2047 header exceeds maxBytes"))
+		}
+		out.Push(raw.ByteAt(i))
+		i += 1
+	}
+	.Ok(String.FromBytes(out.AsSlice()))
+}
+
+fun ExtractHeaderParam(headerVal: String, paramName: String) -> String {
+	let target = paramName.ToAsciiLower()
+	let parts = headerVal.Split(";")
+	var i: I64 = 1
+	for i < parts.Len() {
+		let p = parts[i].Trim()
+		if let .Some(eq) = p.IndexOf("=") {
+			let k = p.Slice(0, eq).Trim().ToAsciiLower()
+			if k == target {
+				var v = p.Slice(eq + 1, p.Len()).Trim()
+				if v.Len() >= 2 && v.ByteAt(0) == b'"' && v.ByteAt(v.Len() - 1) == b'"' {
+					v = v.Slice(1, v.Len() - 1)
+				}
+				return v
+			}
+		}
+		i += 1
+	}
+	""
+}
+
+fun SplitHeadersBody(raw: String) -> struct(String, String) {
+	if let .Some(idx) = raw.IndexOf("\r\n\r\n") {
+		return .(raw.Slice(0, idx), raw.Slice(idx + 4, raw.Len()))
+	}
+	if let .Some(idx) = raw.IndexOf("\n\n") {
+		return .(raw.Slice(0, idx), raw.Slice(idx + 2, raw.Len()))
+	}
+	.(raw, "")
+}
+
+fun ParseMimeHeaders(headerBlock: String) -> Map[String, String] {
+	let out: Map[String, String] = [:]
+	let lines = headerBlock.Split("\n")
+	var lastKey = ""
+	for rawLine in lines {
+		let line = StripCrlf(rawLine)
+		if line.Len() == 0 {
+			continue
+		}
+		if (line.ByteAt(0) == b' ' || line.ByteAt(0) == b'\t') && lastKey.Len() > 0 {
+			let prev = out.Get(lastKey) ?? ""
+			out.Set(lastKey, prev + " " + line.Trim())
+			continue
+		}
+		if let .Some(colon) = line.IndexOf(":") {
+			let k = line.Slice(0, colon).Trim().ToAsciiLower()
+			let v = line.Slice(colon + 1, line.Len()).Trim()
+			out.Set(k, v)
+			lastKey = k
+		}
+	}
+	out
+}
+
+fun ParseMimeRecursive(
+	raw: String,
+	limits: MimeLimits,
+	depth: I64,
+	out: List[MimePart],
+	totalDecoded: ^I64,
+) -> Unit ! ImapError {
+	if depth > limits.maxDepth {
+		return .Err(ImapError.New(.LimitExceeded, "MIME nesting depth exceeds maxDepth"))
+	}
+	if out.Len() >= limits.maxParts {
+		return .Err(ImapError.New(.LimitExceeded, "MIME part count exceeds maxParts"))
+	}
+	let split = SplitHeadersBody(raw)
+	let headers = ParseMimeHeaders(split.0)
+	let bodyStr = split.1
+	let ctRaw = headers.Get("content-type") ?? "text/plain; charset=utf-8"
+	let ctBase = match ctRaw.IndexOf(";") {
+		.Some(sc) => ctRaw.Slice(0, sc).Trim().ToAsciiLower()
+		.None => ctRaw.Trim().ToAsciiLower()
+	}
+	let charset = ExtractHeaderParam(ctRaw, "charset")
+	let boundary = ExtractHeaderParam(ctRaw, "boundary")
+	if ctBase.StartsWith("multipart/") && boundary.Len() > 0 {
+		let delim = "--" + boundary
+		let endDelim = delim + "--"
+		let segments = bodyStr.Split(delim)
+		var i: I64 = 1
+		for i < segments.Len() {
+			var seg = segments[i]
+			if seg.StartsWith("--") || seg.Trim() == endDelim {
+				break
+			}
+			if seg.StartsWith("\r\n") {
+				seg = seg.Slice(2, seg.Len())
+			} else if seg.StartsWith("\n") {
+				seg = seg.Slice(1, seg.Len())
+			}
+			if seg.EndsWith("\r\n") {
+				seg = seg.Slice(0, seg.Len() - 2)
+			} else if seg.EndsWith("\n") {
+				seg = seg.Slice(0, seg.Len() - 1)
+			}
+			try ParseMimeRecursive(seg, limits, depth + 1, out, totalDecoded)
+			i += 1
+		}
+		return .Ok(.())
+	}
+	let cte = (headers.Get("content-transfer-encoding") ?? "7bit").Trim().ToAsciiLower()
+	let cd = headers.Get("content-disposition") ?? ""
+	let rawFn = if ExtractHeaderParam(cd, "filename").Len() > 0 {
+		ExtractHeaderParam(cd, "filename")
+	} else {
+		ExtractHeaderParam(ctRaw, "name")
+	}
+	let filename = if rawFn.Len() > 0 {
+		let decodedName = try DecodeRfc2047Header(rawFn, 1024)
+		SanitizeAttachmentFilename(decodedName)
+	} else {
+		""
+	}
+	let isAtt = cd.ToAsciiLower().StartsWith("attachment") || filename.Len() > 0
+	let rem = limits.maxDecodedBytes - *totalDecoded
+	if rem < 0 {
+		return .Err(ImapError.New(.LimitExceeded, "MIME decoded total exceeds maxDecodedBytes"))
+	}
+	let decoded: List[U8] = if cte == "base64" {
+		try DecodeBase64Mime(bodyStr, rem)
+	} else if cte == "quoted-printable" {
+		try DecodeQuotedPrintable(bodyStr, rem)
+	} else {
+		let bs = bodyStr.Bytes()
+		if bs.Len() > rem {
+			return .Err(ImapError.New(.LimitExceeded, "MIME part exceeds maxDecodedBytes"))
+		}
+		let copy = List[U8].WithCapacity(bs.Len())
+		copy.AppendSlice(bs)
+		copy
+	}
+	*totalDecoded += decoded.Len()
+	out.Push(MimePart{
+		contentType: ctBase
+		charset: if charset.Len() > 0 { charset } else { "utf-8" }
+		encoding: cte
+		filename: filename
+		isAttachment: isAtt
+		body: decoded
+	})
+	.Ok(.())
+}
+
+/// Parses a MIME email body (single-part or nested `multipart/*`) enforcing `limits`.
+pub fun ParseMimeMessage(raw: String, limits: MimeLimits) -> List[MimePart] ! ImapError {
+	if limits.maxDepth < 1 || limits.maxParts < 1 || limits.maxDecodedBytes < 0 {
+		return .Err(ImapError.New(.InvalidInput, "invalid MimeLimits"))
+	}
+	let out: List[MimePart] = []
+	let total = box (0 as I64)
+	try ParseMimeRecursive(raw, limits, 1, out, total)
+	.Ok(out)
+}

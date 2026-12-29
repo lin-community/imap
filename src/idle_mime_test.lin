@@ -1,0 +1,141 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestIdlePushStateMachine(t: ^testing.Test) {
+	var idle = match IdleSession.New("A7") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(idle.State() == .Ready)
+	// Cannot send DONE before idling
+	match idle.DoneCommand() {
+		.Ok(_) => t.Fail("DONE before Idling must fail")
+		.Err(_) => {}
+	}
+	let start = match idle.StartCommand() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(start, "A7 IDLE\r\n")
+	t.Assert(idle.State() == .AwaitingContinuation)
+
+	match idle.FeedLine("+ idling\r\n") {
+		.Ok(ev) => t.Assert(ev == .None)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Assert(idle.State() == .Idling)
+
+	match idle.FeedLine("* 42 EXISTS\r\n") {
+		.Ok(opt) => match opt {
+			.Some(ev) => match ev {
+				.Exists(n) => t.Equal(n, 42)
+				_ => t.Fail("expected Exists event")
+			}
+			.None => t.Fail("expected event")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match idle.FeedLine("* 3 EXPUNGE\r\n") {
+		.Ok(opt) => match opt {
+			.Some(ev) => match ev {
+				.Expunge(n) => t.Equal(n, 3)
+				_ => t.Fail("expected Expunge event")
+			}
+			.None => t.Fail("expected event")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match idle.FeedLine("* 9 FETCH (FLAGS (\\Seen))\r\n") {
+		.Ok(opt) => match opt {
+			.Some(ev) => match ev {
+				.Fetch(n, detail) => {
+					t.Equal(n, 9)
+					t.Assert(detail.Contains("\\Seen"))
+				}
+				_ => t.Fail("expected Fetch event")
+			}
+			.None => t.Fail("expected event")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let done = match idle.DoneCommand() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(done, "DONE\r\n")
+	t.Assert(idle.State() == .DonePending)
+	match idle.FeedLine("A7 OK IDLE terminated\r\n") {
+		.Ok(ev) => t.Assert(ev == .None)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Assert(idle.IsFinished())
+}
+
+@Test
+fun TestMimeMultipartRfc2047AndSanitization(t: ^testing.Test) {
+	// RFC 2047 Q and B decoding
+	let qDec = match DecodeRfc2047Header("=?UTF-8?Q?Hello_World=21?=", 256) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(qDec, "Hello World!")
+	// "TGlu" == base64("Lin")
+	let bDec = match DecodeRfc2047Header("=?UTF-8?B?TGlu?= Mail", 256) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(bDec, "Lin Mail")
+
+	// Filename sanitization prevents path traversal
+	t.Equal(SanitizeAttachmentFilename("../../etc/evil.sh"), "evil.sh")
+	t.Equal(SanitizeAttachmentFilename(#"C:\Windows\System32\a.exe"#), "a.exe")
+	t.Equal(SanitizeAttachmentFilename(".."), "attachment")
+	t.Equal(SanitizeAttachmentFilename(""), "attachment")
+
+	let rawMsg = "Content-Type: multipart/mixed; boundary=\"OUT\"\r\n\r\n" + "--OUT\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"Content-Transfer-Encoding: quoted-printable\r\n\r\n" + "Hello=20=\r\nWorld=21\r\n" +
+		"--OUT\r\n" + "Content-Type: application/octet-stream; name=\"../dir/hello.txt\"\r\n" +
+		"Content-Disposition: attachment; filename=\"../dir/hello.txt\"\r\n" +
+		"Content-Transfer-Encoding: base64\r\n\r\n" + "SGVsbG8=\r\n" + "--OUT--\r\n"
+	let parts = match ParseMimeMessage(rawMsg, MimeLimits{}) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("ParseMimeMessage failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(parts.Len(), 2)
+	t.Equal(String.FromBytes(parts[0].body.AsSlice()), "Hello World!")
+	t.Assert(!parts[0].isAttachment)
+	t.Assert(parts[1].isAttachment)
+	t.Equal(parts[1].filename, "hello.txt")
+	t.Equal(String.FromBytes(parts[1].body.AsSlice()), "Hello")
+
+	// Depth / decoded-bytes bomb limits
+	match ParseMimeMessage(rawMsg, MimeLimits{ maxDepth: 1; maxParts: 8; maxDecodedBytes: 1024 }) {
+		.Ok(_) => t.Fail("expected LimitExceeded for maxDepth=1")
+		.Err(e) => t.Assert(e.kind.EqKind(.LimitExceeded))
+	}
+	match DecodeBase64Mime("SGVsbG8=", 2) {
+		.Ok(_) => t.Fail("expected LimitExceeded for maxDecodedBytes=2")
+		.Err(e) => t.Assert(e.kind.EqKind(.LimitExceeded))
+	}
+}
