@@ -385,3 +385,22 @@ fun TestE2eTlsHostnameMismatchRejected(t: ^testing.Test) {
 	ln.Close()
 	_ = srvTask.Join()
 }
+
+@Test
+fun TestE2eImapsLocalhostResolve(t: ^testing.Test) {
+	let srvCfg = MockImapSelfSigned(t)
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var ln = MockImapListen(t)
+	let port = ln.Port() as I64
+	let opts = MockImapOpts{ srvCfg: srvCfg; implicitTls: true; connCount: 1 }
+	let srvTask = spawn { MockServeMany(ln, opts) }
+
+	let limits = ImapLimits{ maxLineBytes: 65536; maxLiteralBytes: 16777216; timeoutMs: 5000 }
+	var cli = t.AssertOk(ImapClient.ConnectTlsWithConfig("localhost", port, limits, "localhost", certPem))
+	t.Assert(cli.IsTls(), "expected active TLS transport over resolved localhost")
+	t.AssertOk(cli.Logout())
+	cli.Close()
+	ln.Close()
+	let srvOk = srvTask.Join()
+	t.Equal(srvOk, 1)
+}
