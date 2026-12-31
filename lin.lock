@@ -5,17 +5,17 @@ version = 1
 name = "pqc"
 git = "https://github.com/lin-community/pqc.git"
 requested = "version:>=0.2.0"
-rev = "c2375bbe78f07256b14ae06ea665cfae200bdb32"
+rev = "7ad1b2a838d594cedea23315a9287a87c4056cef"
 pkg = "lin-community/pqc"
-version = "0.2.2"
+version = "0.2.4"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "tls"
 git = "https://github.com/lin-community/tls.git"
 requested = "version:>=0.5.0"
-rev = "2375ad01540ec5475fd70d2888d2cf770a17103e"
+rev = "d95d4c82ecd72e8fb2165f38a26d5dcf4c760b31"
 pkg = "lin-community/tls"
-version = "0.5.1"
+version = "0.5.2"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["pqc"]
