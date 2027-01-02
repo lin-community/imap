@@ -6,7 +6,7 @@ Pure-Lin **IMAP4rev1/rev2** client (`RFC 3501` / `RFC 9051`) built for [Lin](htt
 
 ## Features
 
-- **Sans-IO Pure Core** (`src/errors.lin`, `src/types.lin`, `src/protocol.lin`, `src/arena.lin`):
+- **Sans-IO Pure Core** (`src/errors.lin`, `src/types.lin`, `src/protocol.lin`, `src/arena.lin`, `src/fetch_parse.lin`):
   - Zero I/O, zero clocks, zero global mutable state — portable to `wasm32` / `js` targets.
   - `ParseResponseLine(line, limits)` classifies `TaggedOk`, `TaggedNo`, `TaggedBad`, `Untagged`, and `Continuation`, accepting both `\r\n` and `\n` line endings while rejecting embedded CR/LF/NUL smuggling.
   - **Flat Arena** (`ImapArena`) linked strictly by `I32` indices (no recursive value enums) for safe parsing of nested `LIST` and `FETCH` / `ENVELOPE` payloads up to `IMAP_MAX_DEPTH = 64` and `IMAP_MAX_ARENA_NODES = 16384`.
@@ -26,7 +26,7 @@ Add to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/imap" = "0.1.4"
+"lin-community/imap" = "0.1.6"
 ```
 
 ## Quick Start
@@ -68,14 +68,14 @@ Use `ImapClient.ConnectTlsWithConfig(host, port, limits, serverName, rootCaPem)`
 
 ## Performance Baselines
 
-Measured on Apple Silicon (`aarch64-macos`) with `Lin 0.22.0-rc.1` (`lin bench . --samples 5 --time 200ms`):
+Measured on Apple Silicon (`aarch64-macos`) with `Lin 0.22.0` (`lin bench --opt speed --time 100ms --samples 3 .`):
 
-| Benchmark | `0.1.3` | `0.1.4` | Speedup | Throughput (`0.1.4`) | B/op / allocs (`0.1.4`) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchParseTaggedOk` | `302.9 ns` (`45 B / 2a`) | `117.9 ns` | **2.57x** | - | `0 B / 0a` |
-| `BenchFormatSelectCmd` | `360.7 ns` (`88 B / 2a`) | `142.7 ns` | **2.53x** | - | `36 B / 1a` |
-| `BenchParseLiteral16KB` | `3.2 us` (`4.79 GB/s`, `19.0 KB / 8a`) | `1.3 us` | **2.46x** | `11.76 GB/s` | `737 B / 4a` (`26.4x` less heap) |
-| `BenchParseFetchEnvelope` | `4.1 us` (`2.7 KB / 16a`) | `2.8 us` | **1.46x** | - | `2.1 KB / 5a` (`3.2x` fewer allocs) |
+| Benchmark | `0.1.6` Median | Throughput | B/op / allocs |
+| :--- | ---: | ---: | ---: |
+| `BenchParseTaggedOk` | `134.1 ns` | - | `0 B / 0a` |
+| `BenchFormatSelectCmd` | `169.1 ns` | - | `36 B / 1a` |
+| `BenchParseLiteral16KB` | `1.6 us` | `9.62 GB/s` | `741 B / 4a` |
+| `BenchParseFetchEnvelope` | `3.3 us` | - | `2.1 KB / 5a` |
 
 `ParseFetchSummaryFromBytes` parses directly over the input `Slice[U8]` using a fixed 65-frame stack array without cloning literal payloads, while `ParseSexprArena` retains a self-contained owned `ImapArena.source` copy with zero `unsafe`.
 

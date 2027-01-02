@@ -1,6 +1,6 @@
 [package]
 name = "imap"
-version = "0.1.5"
+version = "0.1.6"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin IMAP4rev1/rev2 client (RFC 3501/9051) with Sans-IO Flat Arena response/literal parser and verified TLS 1.3 IMAPS/STARTTLS transport over tls."

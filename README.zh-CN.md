@@ -6,7 +6,7 @@
 
 ## 核心特性
 
-- **Sans-IO 纯核心**（`src/errors.lin`、`src/types.lin`、`src/protocol.lin`、`src/arena.lin`）：
+- **Sans-IO 纯核心**（`src/errors.lin`、`src/types.lin`、`src/protocol.lin`、`src/arena.lin`、`src/fetch_parse.lin`）：
   - 无 IO、无系统时钟、无全局可变状态，天然兼容 `wasm32` / `js` 目标。
   - `ParseResponseLine(line, limits)` 准确识别 `TaggedOk`、`TaggedNo`、`TaggedBad`、`Untagged`、`Continuation`，兼容 `\r\n` 与 `\n`，并拒绝行内嵌 CR/LF/NUL 走私。
   - **扁平 Arena（`ImapArena`）**：全部节点通过 `I32` 索引连接（零自递归值枚举），安全解析 `LIST` 与 `FETCH` / `ENVELOPE` 嵌套列表（硬顶 `IMAP_MAX_DEPTH = 64`、`IMAP_MAX_ARENA_NODES = 16384`）。
@@ -26,7 +26,7 @@
 
 ```toml
 [dependencies]
-"lin-community/imap" = "0.1.4"
+"lin-community/imap" = "0.1.6"
 ```
 
 ## 快速上手
@@ -68,14 +68,14 @@ try cli.Logout()
 
 ## 性能基线
 
-在 Apple Silicon (`aarch64-macos`) 上使用 `Lin 0.22.0-rc.1`（`lin bench . --samples 5 --time 200ms`）实测：
+在 Apple Silicon (`aarch64-macos`) 上使用 `Lin 0.22.0`（`lin bench --opt speed --time 100ms --samples 3 .`）实测：
 
-| 基准测试 | `0.1.3` | `0.1.4` | 加速比 | 吞吐（`0.1.4`） | 内存 / 分配（`0.1.4`） |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchParseTaggedOk` | `302.9 ns`（`45 B / 2a`） | `117.9 ns` | **2.57x** | - | `0 B / 0a` |
-| `BenchFormatSelectCmd` | `360.7 ns`（`88 B / 2a`） | `142.7 ns` | **2.53x** | - | `36 B / 1a` |
-| `BenchParseLiteral16KB` | `3.2 us`（`4.79 GB/s`，`19.0 KB / 8a`） | `1.3 us` | **2.46x** | `11.76 GB/s` | `737 B / 4a`（堆占用降低 `26.4x`） |
-| `BenchParseFetchEnvelope` | `4.1 us`（`2.7 KB / 16a`） | `2.8 us` | **1.46x** | - | `2.1 KB / 5a`（分配次数减少 `3.2x`） |
+| 基准测试 | `0.1.6` 中位数 | 吞吐 | 内存 / 分配 |
+| :--- | ---: | ---: | ---: |
+| `BenchParseTaggedOk` | `134.1 ns` | - | `0 B / 0a` |
+| `BenchFormatSelectCmd` | `169.1 ns` | - | `36 B / 1a` |
+| `BenchParseLiteral16KB` | `1.6 us` | `9.62 GB/s` | `741 B / 4a` |
+| `BenchParseFetchEnvelope` | `3.3 us` | - | `2.1 KB / 5a` |
 
 说明：`ParseFetchSummaryFromBytes` 基于 65 帧栈数组直接对输入 `Slice[U8]` 解析，无需拷贝 16 KiB 字面量载荷；`ParseSexprArena` 仍保留自包含的 `ImapArena.source` 拷贝且全程零 `unsafe`。
 
